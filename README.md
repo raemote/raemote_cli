@@ -102,6 +102,11 @@ SSH is opt-in and all-or-nothing: every paired device can reach `sshd`, and
 per-app port allowlists do **not** restrict it. Only enable it for servers whose
 paired devices you trust with a shell.
 
+If a password-only client (the iOS app) says the password was rejected while
+`raemote ssh` logs in, check `AuthenticationMethods`: a **comma means all**
+methods are required (`publickey,password`), while a **space means any one**
+(`publickey password`). A password-only client cannot satisfy an AND list.
+
 ## Commands
 
 ```sh
