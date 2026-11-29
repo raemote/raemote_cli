@@ -345,7 +345,7 @@ pub fn filter_listeners_detailed(
     }
 
     // Deterministic order (by port) so names/catalog stay stable across scans.
-    out.sort_by(|a, b| a.origin.port.cmp(&b.origin.port));
+    out.sort_by_key(|a| a.origin.port);
     skipped.sort_by_key(|s| s.origin.clone());
     FilterOutcome {
         candidates: out,
