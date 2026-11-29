@@ -205,7 +205,7 @@ fn save_last_to(path: &Path, node: EndpointId, name: &str) -> Result<()> {
 // Endpoint + identity
 // ---------------------------------------------------------------------------
 
-async fn build_endpoint() -> Result<Endpoint> {
+pub(crate) async fn build_endpoint() -> Result<Endpoint> {
     let secret = load_or_create_client_key()?;
     let mut builder = Endpoint::builder(presets::N0).secret_key(secret);
 
@@ -237,7 +237,7 @@ async fn build_endpoint() -> Result<Endpoint> {
 /// Load this machine's connector identity (`~/.raemote/client.key`), creating
 /// it on first run. Shared with the dev client example: one machine, one
 /// device entry on the server.
-fn load_or_create_client_key() -> Result<SecretKey> {
+pub(crate) fn load_or_create_client_key() -> Result<SecretKey> {
     let path = client_key_path()?;
     if path.exists() {
         let bytes = std::fs::read(&path)

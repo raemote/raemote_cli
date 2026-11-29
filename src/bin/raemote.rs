@@ -58,6 +58,11 @@ enum Commands {
         #[arg(long)]
         no_open: bool,
     },
+    /// Open an SSH login to a paired server over the iroh tunnel
+    Ssh {
+        /// `[user@]<node-id>` — the user defaults to `$USER`
+        target: String,
+    },
     /// Manage paired devices
     #[command(alias = "authorized")]
     Devices {
@@ -218,6 +223,7 @@ async fn main() -> Result<()> {
         Commands::Connect { target, port, no_open } => {
             raemote::connector::run(target.as_deref(), port, !no_open).await
         }
+        Commands::Ssh { target } => raemote::ssh_client::run(&target).await,
         Commands::Devices { command } => match command {
             DevicesCommands::List { json } => cmd_devices_list(json).await,
             DevicesCommands::Rename { node_id, name } => cmd_devices_rename(&node_id, &name).await,

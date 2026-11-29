@@ -24,7 +24,9 @@
 //! on-disk configuration, and [`proxy`] and [`lock`] add an outbound proxy and
 //! a single-instance guard. [`connector`] is the CLI's own local web client
 //! (`raemote connect`), pairing this machine and reverse-proxying a remote
-//! server's apps to `127.0.0.1`. [`watchdog`] keeps the endpoint reachable by
+//! server's apps to `127.0.0.1`. [`ssh_client`] is the CLI-side `raemote ssh`
+//! login that hands a tunneled loopback port to the system `ssh` client.
+//! [`watchdog`] keeps the endpoint reachable by
 //! rebuilding it in place when iroh's relay task stalls.
 //!
 //! # Configuration
@@ -58,4 +60,5 @@ pub mod proxy;
 pub mod qr;
 pub mod service;
 pub mod ssh;
+pub mod ssh_client;
 pub mod watchdog;

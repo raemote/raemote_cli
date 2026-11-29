@@ -73,12 +73,42 @@ any other computer.
 The paired computer shows up in `raemote devices list` like any phone — give it
 a name, restrict it with `--ports`, revoke it when you're done.
 
+## SSH
+
+Raemote can forward SSH over the same encrypted iroh tunnel (no port forwarding
+on your router, no separate `pigeons` tool). On the server, with an `sshd`
+listening on loopback:
+
+```sh
+raemote config set ssh.enabled true
+raemote config set ssh.ssh_port 22   # optional; default 22
+raemote reload
+```
+
+Then, from a computer that is already paired with that server:
+
+```sh
+raemote ssh '<server-node-id>'       # username defaults to $USER
+raemote ssh 'leo@<server-node-id>'
+```
+
+This starts your system's `ssh` client against a temporary loopback port, so
+password prompts, SSH keys, ssh-agent and host handling all behave as usual —
+only the network hop is different. Pair this machine first with
+`raemote connect '<link from raemote pair>'`. The paired iOS app shows a
+dedicated **SSH Shell** button on the server screen too.
+
+SSH is opt-in and all-or-nothing: every paired device can reach `sshd`, and
+per-app port allowlists do **not** restrict it. Only enable it for servers whose
+paired devices you trust with a shell.
+
 ## Commands
 
 ```sh
 raemote status                        # running? how many apps found?
 raemote discover                      # rescan now (also runs every 30s)
 raemote connect [<uri|node-id>]       # browse this server's apps in a local web UI
+raemote ssh [user@]<node-id>         # SSH login over the iroh tunnel
 raemote apps list                     # what was found, plus manual entries
 raemote apps add <name> <port>        # pin an app discovery missed
 raemote apps hide <name|host:port>    # hide a false positive (unhide restores it)
@@ -110,6 +140,10 @@ raemote stop | start | restart
   (`raemote config set bind.allow_ports 3000,8080` works too); a per-link
   `raemote pair --ports`/`--all` overrides it, and setting it alongside a
   pinned `token` keeps that link's restriction across restarts.
+- **SSH forwarding**: off by default; enable with `raemote config set ssh.enabled true`
+  and `raemote reload`. It reaches `127.0.0.1:<ssh.ssh_port>` on the server from
+  any paired device. SSH deliberately ignores per-device app port scopes — see
+  [SSH](#ssh) above.
 - **Long-lived pairing link**: pin a token in `~/.raemote/config.toml`
   (`[bind]` → `token = "…64 hex…"`, `token_ttl_secs = 3153600000`) or set
   `RAEMOTE_BIND_TOKEN`, then `raemote pair`. That link is a secret — anyone
