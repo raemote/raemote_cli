@@ -542,13 +542,17 @@ fn info(state: &AppState, auth: &AuthState, node: EndpointId) -> Response<ResBod
         let cfg = state.config.read().expect("config poisoned");
         (crate::config::server_name(&cfg), cfg.sshd.enabled)
     };
+    // `ssh` is retained as a read-only alias for app builds made before the
+    // config rename; config keys themselves are `sshd.enabled` / `sshd.port`.
+    let sshd_info = serde_json::json!({ "enabled": sshd_enabled });
     json_response(
         StatusCode::OK,
         serde_json::json!({
             "name": name,
             "version": env!("CARGO_PKG_VERSION"),
             "access": scope_json(&auth.scope_for(node)),
-            "sshd": { "enabled": sshd_enabled },
+            "sshd": sshd_info.clone(),
+            "ssh": sshd_info,
         }),
     )
 }
