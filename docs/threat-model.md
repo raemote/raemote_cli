@@ -23,6 +23,65 @@ their machine.
 - **Network** — the Internet and any relays. Untrusted.
 - **Relay operators** — forward encrypted packets; cannot read them.
 
+## Protocol layout: two ALPNs, two trust levels
+
+Clients and the daemon speak two separate iroh ALPNs. That split — not a mode
+flag inside one protocol — is what keeps "may connect at all" apart from "may
+use the app API":
+
+| | `raemote/bind/0` (`src/bind.rs`) | `raemote/0` (`src/http.rs`) |
+| --- | --- | --- |
+| Accepts | any identity — pairing an unknown device is the point | only identities in `authorized_nodes` |
+| Refusal | never refused at accept; answers `OK` or `DENY <reason>` | closed with `401` before any stream is accepted |
+| Exchange | one stream, one plain-text token line, then the connection is dropped | HTTP/1, multiplexed, for the life of the connection |
+| Limits | its own concurrency cap (`bind.max_concurrent_connections`, default 50) and a 10 s timeout | per-device concurrency cap and rate limit |
+
+The refusal is a **connection close, not a failed handshake**: by the time a
+handler runs, the QUIC/TLS connection is already up (the server decides the ALPN
+before it knows, or cares, who the peer is). So an unpaired device that dials
+`raemote/0` does complete the handshake and is then closed with iroh error code
+`401` — it never receives an HTTP response, and no HTTP parser is ever built on
+that connection, because `hyper` is only instantiated per stream after the
+authorization check passes. An unknown ALPN is the only case where the
+connection is never established at all.
+
+Why not one ALPN carrying a mode:
+
+1. **The authorization boundary is structural.** ALPN is negotiated in the
+   QUIC/TLS handshake and cannot be forged by the peer, so the daemon picks the
+   handler before it reads a single attacker-controlled byte. With one ALPN,
+   "I am pairing" would be a value the caller writes into the stream, and
+   everything behind that parse — the HTTP parser, the reverse proxy, the rate
+   limiter — would be reachable by anyone who can open a connection. Today the
+   only code an unauthenticated peer reaches is the handful of lines that close
+   the serve connection.
+2. **Only one code path can grow the trusted set.** Authorizing a token happens
+   in exactly one place, the bind handler; the serve handler has no code path
+   that accepts one. Growing `authorized_nodes` and proxying app traffic never
+   share code. (An invitation is *minted* from an authorized serve connection,
+   but redeeming it is still a bind handshake.)
+3. **The two connections have opposite lifecycles.** A bind connection is
+   disposable: it is held for a 5 s grace period after the reply so the reply is
+   not lost to an abrupt close, then dropped, and the client never reuses it for
+   anything else. A serve connection is long-lived and cached. One connection
+   that "starts as pairing and becomes data" would have to pick one close
+   semantics; keeping them apart keeps the token out of every data path by
+   construction.
+4. **Resource isolation.** Two independent limits: a flood of pairing attempts
+   cannot consume a paired device's stream budget, and a device opening many
+   streams cannot crowd out pairing.
+5. **Capabilities are enumerable.** The endpoint accepts only the ALPNs it
+   registers, so adding or withholding a protocol later (a media channel, a
+   pairing-only deployment) is a registration change, not a branch inside an
+   existing protocol.
+
+The cost is one extra handshake at pairing time — the bind connection is not
+upgraded, so the first API request dials the serve ALPN — plus two handlers to
+keep in sync, each with its own protocol version. Both are accepted
+deliberately: if a one-step "scan, then immediately see the catalog" flow is
+ever wanted, the right move is to return a catalog snapshot in the bind reply,
+not to merge the ALPNs.
+
 ## What Raemote protects
 
 1. **Transport confidentiality and integrity.** All client/server traffic runs
@@ -76,7 +135,9 @@ their machine.
 | Guessing the pairing token | 256-bit token, constant-time compare, expiry, failed-attempt lockout |
 | Stolen/expired pairing link | Short TTL; token expires and is replaceable; post-expiry reuse fails |
 | Stolen/expired invitation link | One-time (consumed on first use), short TTL, minted only by an already-authorized device |
-| Unauthorized serve connections | Device-identity allowlist; unauthorized connections closed |
+| Unauthorized serve connections | Device-identity allowlist; unauthorized connections closed before a stream is accepted |
+| An unauthenticated peer reaching the proxy or HTTP parser | Separate ALPN: the bind handler only reads one bounded token line; the serve handler and proxy are unreachable from it |
+| Pairing attempts starving paired devices | Per-ALPN concurrency limits: bind cannot consume a device's stream or rate budget |
 | A paired device reaching an app outside its grant | Per-device scope checked on every `/app/` request (403) and on catalog/discovery listing; scope persisted fail-closed |
 | A restricted device widening access through an invite | Invite ports must be a subset of the inviter's live scope (400 `beyond_grant`); redemption stores the scope decided at mint time; re-pairing never re-evaluates an existing grant |
 | A revoked device with an open connection | Authorization is re-checked on every request; the connection is closed |
