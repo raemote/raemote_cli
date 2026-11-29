@@ -538,9 +538,9 @@ fn catalog_app_json(app: &crate::catalog::CatalogApp) -> serde_json::Value {
 /// `access` reports the calling device's own scope, so a restricted client can
 /// show "limited access" without a separate round-trip.
 fn info(state: &AppState, auth: &AuthState, node: EndpointId) -> Response<ResBody> {
-    let name = {
+    let (name, ssh_enabled) = {
         let cfg = state.config.read().expect("config poisoned");
-        crate::config::server_name(&cfg)
+        (crate::config::server_name(&cfg), cfg.ssh.enabled)
     };
     json_response(
         StatusCode::OK,
@@ -548,6 +548,7 @@ fn info(state: &AppState, auth: &AuthState, node: EndpointId) -> Response<ResBod
             "name": name,
             "version": env!("CARGO_PKG_VERSION"),
             "access": scope_json(&auth.scope_for(node)),
+            "ssh": { "enabled": ssh_enabled },
         }),
     )
 }

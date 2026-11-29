@@ -23,18 +23,25 @@ their machine.
 - **Network** — the Internet and any relays. Untrusted.
 - **Relay operators** — forward encrypted packets; cannot read them.
 
-## Protocol layout: two ALPNs, two trust levels
+## Protocol layout: three ALPNs, two trust levels
 
-Clients and the daemon speak two separate iroh ALPNs. That split — not a mode
-flag inside one protocol — is what keeps "may connect at all" apart from "may
-use the app API":
+Clients and the daemon speak three separate iroh ALPNs. That split — not a
+mode flag inside one protocol — is what keeps "may connect at all" apart from
+"may use the app API" and "may open a shell":
 
-| | `raemote/bind/0` (`src/bind.rs`) | `raemote/0` (`src/http.rs`) |
-| --- | --- | --- |
-| Accepts | any identity — pairing an unknown device is the point | only identities in `authorized_nodes` |
-| Refusal | never refused at accept; answers `OK` or `DENY <reason>` | closed with `401` before any stream is accepted |
-| Exchange | one stream, one plain-text token line, then the connection is dropped | HTTP/1, multiplexed, for the life of the connection |
-| Limits | its own concurrency cap (`bind.max_concurrent_connections`, default 50) and a 10 s timeout | per-device concurrency cap and rate limit |
+| | `raemote/bind/0` (`src/bind.rs`) | `raemote/0` (`src/http.rs`) | `raemote/ssh/0` (`src/ssh.rs`) |
+| --- | --- | --- | --- |
+| Accepts | any identity — pairing an unknown device is the point | only identities in `authorized_nodes` | only identities in `authorized_nodes`, and only when `[ssh] enabled = true` |
+| Refusal | never refused at accept; answers `OK` or `DENY <reason>` | closed with `401` before any stream is accepted | closed with `401` (unpaired) or `503` (SSH disabled) before any stream is accepted |
+| Exchange | one stream, one plain-text token line, then the connection is dropped | HTTP/1, multiplexed, for the life of the connection | one bidirectional byte stream for one SSH session, spliced to `127.0.0.1:<ssh_port>` |
+| Limits | its own concurrency cap (`bind.max_concurrent_connections`, default 50) and a 10 s timeout | per-device concurrency cap and rate limit | one session per connection; counts as a live connection for the watchdog |
+
+The SSH ALPN does not implement SSH: it carries raw bytes between the paired
+client's SSH implementation and the machine's own `sshd`. Authentication
+(password, public key, 2FA) and the shell are entirely the `sshd`'s business;
+Raemote never sees a credential or a keystroke in plaintext (they are inside
+the SSH protocol, itself inside iroh's QUIC/TLS). It was written from scratch
+for Raemote's own ALPN namespace, not copied from another project.
 
 The refusal is a **connection close, not a failed handshake**: by the time a
 handler runs, the QUIC/TLS connection is already up (the server decides the ALPN
@@ -67,17 +74,19 @@ Why not one ALPN carrying a mode:
    that "starts as pairing and becomes data" would have to pick one close
    semantics; keeping them apart keeps the token out of every data path by
    construction.
-4. **Resource isolation.** Two independent limits: a flood of pairing attempts
-   cannot consume a paired device's stream budget, and a device opening many
-   streams cannot crowd out pairing.
+4. **Resource isolation.** Pairing, the web API and SSH have separate
+   connections: a flood of pairing attempts cannot consume a paired device's
+   stream budget, and an SSH session cannot crowd out pairing or HTTP streams.
 5. **Capabilities are enumerable.** The endpoint accepts only the ALPNs it
    registers, so adding or withholding a protocol later (a media channel, a
    pairing-only deployment) is a registration change, not a branch inside an
-   existing protocol.
+   existing protocol. SSH can be withheld entirely by leaving
+   `[ssh] enabled = false` — the ALPN is still registered, but every accept is
+   refused with `503` before a stream is opened.
 
 The cost is one extra handshake at pairing time — the bind connection is not
-upgraded, so the first API request dials the serve ALPN — plus two handlers to
-keep in sync, each with its own protocol version. Both are accepted
+upgraded, so the first API request dials the serve ALPN — plus three handlers to
+keep in sync, each with its own protocol version. Those are accepted
 deliberately: if a one-step "scan, then immediately see the catalog" flow is
 ever wanted, the right move is to return a catalog snapshot in the bind reply,
 not to merge the ALPNs.
@@ -113,6 +122,10 @@ not to merge the ALPNs.
    inviter itself has: a request body naming wider ports is rejected with `400`,
    and a bodyless request (what the iOS app sends) inherits the inviter's
    scope exactly.
+9. **Optional SSH access, gated by pairing.** With `[ssh] enabled = true`, a
+   paired device can open an SSH session over iroh to the machine's own
+   `sshd`. Unpaired devices are refused before a stream is accepted, and SSH is
+   off by default.
 
 ## What Raemote does NOT protect
 
@@ -120,7 +133,10 @@ not to merge the ALPNs.
   device access*. If an app has its own login, that login still applies.
 - **A compromised paired device.** Anyone with an unlocked, paired phone has the
   same access that phone has — and no more than that device's scope allows, so
-  a phone you restricted to two apps stays inside those two apps.
+  a phone you restricted to two apps stays inside those two apps. **App port
+  scopes do not restrict SSH**: with `[ssh] enabled = true`, any paired device
+  can reach the machine's SSH server, and whatever credentials/2FA that `sshd`
+  requires still apply.
 - **A compromised or malicious server operator.** Raemote runs on the owner's
   machine and trusts the owner.
 - **Metadata.** Relay and network observers can see that a connection happened
@@ -136,6 +152,7 @@ not to merge the ALPNs.
 | Stolen/expired pairing link | Short TTL; token expires and is replaceable; post-expiry reuse fails |
 | Stolen/expired invitation link | One-time (consumed on first use), short TTL, minted only by an already-authorized device |
 | Unauthorized serve connections | Device-identity allowlist; unauthorized connections closed before a stream is accepted |
+| Unauthorized SSH connections | Same allowlist on `raemote/ssh/0`; `401` before a stream, `503` when SSH is disabled; no local TCP socket is opened for a refused peer |
 | An unauthenticated peer reaching the proxy or HTTP parser | Separate ALPN: the bind handler only reads one bounded token line; the serve handler and proxy are unreachable from it |
 | Pairing attempts starving paired devices | Per-ALPN concurrency limits: bind cannot consume a device's stream or rate budget |
 | A paired device reaching an app outside its grant | Per-device scope checked on every `/app/` request (403) and on catalog/discovery listing; scope persisted fail-closed |

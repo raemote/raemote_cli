@@ -324,6 +324,11 @@ async fn cmd_status(json: bool) -> Result<()> {
             println!("connected  : {} live connection(s)", s.active_connections);
             println!("limiters   : {} cached (one per connected device)", s.cached_limiters);
             println!("discovered : {} app(s)", s.discovered_count);
+            if s.ssh_enabled {
+                println!("ssh        : enabled (127.0.0.1:{})", s.ssh_port);
+            } else {
+                println!("ssh        : disabled");
+            }
             match s.token_expires_at_unix {
                 Some(exp) if exp > unix_now() => {
                     println!("pairing    : expires in {}", humanize_duration(exp - unix_now()))
@@ -955,6 +960,39 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
             ));
         }
 
+        // SSH is opt-in. When enabled, check that something actually listens on
+        // the configured loopback port; an unreachable sshd is a common setup
+        // mistake that would otherwise only surface as a failed session.
+        if s.ssh_enabled {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                tokio::net::TcpStream::connect(("127.0.0.1", s.ssh_port)),
+            )
+            .await
+            {
+                Ok(Ok(_)) => checks.push(Check::ok(
+                    "ssh",
+                    format!("enabled, 127.0.0.1:{} reachable", s.ssh_port),
+                )),
+                Ok(Err(err)) => checks.push(
+                    Check::warn(
+                        "ssh",
+                        format!("enabled but 127.0.0.1:{} refused the connection: {err}", s.ssh_port),
+                    )
+                    .with_hint("start sshd, or fix `raemote config set ssh.ssh_port`"),
+                ),
+                Err(_) => checks.push(
+                    Check::warn(
+                        "ssh",
+                        format!("enabled but 127.0.0.1:{} timed out", s.ssh_port),
+                    )
+                    .with_hint("check the loopback SSH server and any local firewall"),
+                ),
+            }
+        } else {
+            checks.push(Check::ok("ssh", "disabled"));
+        }
+
         match s.token_expires_at_unix {
             Some(exp) if exp > unix_now() => checks.push(Check::ok(
                 "pairing token",
@@ -1192,6 +1230,8 @@ fn cmd_config_get(key: &str) -> Result<()> {
         "serve.rate_limit.refill" => Some(cfg.serve.rate_limit.refill.to_string()),
         "serve.rate_limit.interval_ms" => Some(cfg.serve.rate_limit.interval_ms.to_string()),
         "serve.rate_limit.max" => Some(cfg.serve.rate_limit.max.to_string()),
+        "ssh.enabled" => Some(cfg.ssh.enabled.to_string()),
+        "ssh.ssh_port" => Some(cfg.ssh.ssh_port.to_string()),
         "network.proxy" => Some(cfg.network.proxy.clone().unwrap_or_default()),
         "network.relay_url" => Some(cfg.network.relay_url.clone().unwrap_or_default()),
         "discovery.loopback_only" => Some(cfg.discovery.loopback_only.to_string()),
@@ -1260,6 +1300,12 @@ async fn cmd_config_set(key: &str, value: &str) -> Result<()> {
         }
         "serve.rate_limit.max" => {
             cfg.serve.rate_limit.max = value.parse().context("invalid value")?;
+        }
+        "ssh.enabled" => {
+            cfg.ssh.enabled = value.parse().context("invalid value")?;
+        }
+        "ssh.ssh_port" => {
+            cfg.ssh.ssh_port = value.parse().context("invalid value")?;
         }
         "discovery.loopback_only" => {
             cfg.discovery.loopback_only = value.parse().context("invalid value")?;

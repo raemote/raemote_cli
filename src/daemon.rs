@@ -24,6 +24,7 @@ use crate::ipc::{
     StatusResponse, TokenResponse,
 };
 use crate::qr::print_binding;
+use crate::ssh::{SshHandler, SSH_ALPN};
 use crate::watchdog::{EndpointHandle, HealRequest, RelayActorSignal, RelayActorWedgeLayer};
 
 /// How long `DiscoverNow` waits for a scan to complete.
@@ -84,9 +85,9 @@ impl IpcHandler for DaemonState {
                     .read()
                     .expect("catalog poisoned")
                     .discovered_count();
-                let server_name = {
+                let (server_name, ssh_enabled, ssh_port) = {
                     let cfg = self.config.read().expect("config poisoned");
-                    config::server_name(&cfg)
+                    (config::server_name(&cfg), cfg.ssh.enabled, cfg.ssh.ssh_port)
                 };
                 Response::Status(StatusResponse {
                     name: server_name,
@@ -128,6 +129,8 @@ impl IpcHandler for DaemonState {
                             reason: r.reason,
                             at_unix: r.at_unix,
                         }),
+                    ssh_enabled,
+                    ssh_port,
                 })
             }
             Request::GetToken => match self.auth.current_token_info() {
@@ -364,27 +367,45 @@ async fn bind_endpoint(cfg: &Config, secret_key: &iroh::SecretKey) -> Result<End
     Ok(endpoint)
 }
 
-/// Spawn the protocol router (bind + serve ALPNs) on `endpoint`.
-fn spawn_router(
-    endpoint: &Endpoint,
+/// Shared handler state, passed together so the router builder stays readable
+/// and the watchdog rebuild registers exactly the same handlers.
+#[derive(Clone)]
+struct RouterInputs {
     auth: Arc<AuthState>,
     bind_concurrency: usize,
     state: Arc<AppState>,
+    config: Arc<RwLock<Config>>,
     config_generation: Arc<AtomicU64>,
     active_connections: Arc<AtomicUsize>,
     limiters: crate::http::LimiterRegistry,
-) -> Router {
+}
+
+/// Spawn the protocol router (bind, serve and SSH ALPNs) on `endpoint`.
+fn spawn_router(endpoint: &Endpoint, inputs: RouterInputs) -> Router {
+    let RouterInputs {
+        auth,
+        bind_concurrency,
+        state,
+        config,
+        config_generation,
+        active_connections,
+        limiters,
+    } = inputs;
     Router::builder(endpoint.clone())
         .accept(BIND_ALPN, BindHandler::new(auth.clone(), bind_concurrency))
         .accept(
             SERVE_ALPN,
             ServeHandler::new(
                 state,
-                auth,
+                auth.clone(),
                 config_generation,
-                active_connections,
+                active_connections.clone(),
                 limiters,
             ),
+        )
+        .accept(
+            SSH_ALPN,
+            SshHandler::new(auth, config, active_connections),
         )
         .spawn()
 }
@@ -475,24 +496,18 @@ pub async fn run() -> Result<()> {
     // The knob is applied at handler construction (it cannot change during a
     // run; reload reports it as restart-required instead of silently relying
     // on the default). Same for the endpoint: a rebuild re-uses this closure so
-    // the new node accepts the same two ALPNs with the same handlers.
+    // the new node accepts the same three ALPNs with the same handlers.
     let make_router = {
-        let auth = auth.clone();
-        let state = state.clone();
-        let config_generation = config_generation.clone();
-        let active_connections = active_connections.clone();
-        let limiters = limiters.clone();
-        move |endpoint: &Endpoint| {
-            spawn_router(
-                endpoint,
-                auth.clone(),
-                bind_concurrency,
-                state.clone(),
-                config_generation.clone(),
-                active_connections.clone(),
-                limiters.clone(),
-            )
-        }
+        let inputs = RouterInputs {
+            auth: auth.clone(),
+            bind_concurrency,
+            state: state.clone(),
+            config: config.clone(),
+            config_generation: config_generation.clone(),
+            active_connections: active_connections.clone(),
+            limiters: limiters.clone(),
+        };
+        move |endpoint: &Endpoint| spawn_router(endpoint, inputs.clone())
     };
     let node = Arc::new(tokio::sync::Mutex::new(RunningNode {
         endpoint: endpoint.clone(),

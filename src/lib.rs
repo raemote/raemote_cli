@@ -15,8 +15,9 @@
 //! # How it fits together
 //!
 //! [`identity`] loads the persistent iroh key. [`auth`] mints short-lived
-//! pairing tokens and remembers authorized devices. [`bind`] and [`http`] are
-//! the two iroh ALPNs: pairing, and the HTTP API guarded by [`auth`]. The
+//! pairing tokens and remembers authorized devices. [`bind`], [`http`] and
+//! [`ssh`] are the three iroh ALPNs: pairing, the HTTP API guarded by
+//! [`auth`], and SSH forwarding to a local `sshd` (opt-in). The
 //! [`discovery`] engine and [`catalog`] turn the machine's listening sockets
 //! into a list of web apps. [`daemon`] wires it all together, and [`ipc`] lets
 //! the CLI drive a running daemon over a Unix socket. [`config`] describes the
@@ -56,4 +57,5 @@ pub mod logs;
 pub mod proxy;
 pub mod qr;
 pub mod service;
+pub mod ssh;
 pub mod watchdog;

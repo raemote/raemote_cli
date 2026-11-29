@@ -31,6 +31,9 @@ pub struct Config {
     /// HTTP serving limits.
     #[serde(default)]
     pub serve: ServeConfig,
+    /// SSH forwarding over iroh to a local SSH server.
+    #[serde(default)]
+    pub ssh: SshConfig,
     /// Local web-app discovery.
     #[serde(default)]
     pub discovery: DiscoveryConfig,
@@ -161,6 +164,34 @@ impl Default for RateLimitConfig {
             max: 1000,
         }
     }
+}
+
+/// SSH-over-iroh forwarding settings.
+///
+/// SSH is opt-in: a paired device gets access only when `enabled` is true.
+/// Authorization is all-or-nothing — per-device app port scopes do not apply
+/// to SSH (see `docs/threat-model.md`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshConfig {
+    /// Whether paired devices may open an SSH session.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Loopback port of the machine's SSH server.
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ssh_port: default_ssh_port(),
+        }
+    }
+}
+
+fn default_ssh_port() -> u16 {
+    22
 }
 
 /// Local web-app discovery settings.
@@ -407,6 +438,8 @@ fn env_override(config: &mut Config) -> Result<()> {
         "RAEMOTE_RATE_LIMIT_INTERVAL_MS",
     );
     override_from_env(&mut config.serve.rate_limit.max, "RAEMOTE_RATE_LIMIT_MAX");
+    override_from_env(&mut config.ssh.enabled, "RAEMOTE_SSH_ENABLED");
+    override_from_env(&mut config.ssh.ssh_port, "RAEMOTE_SSH_PORT");
     override_from_env(&mut config.discovery.enabled, "RAEMOTE_DISCOVERY_ENABLED");
     override_from_env(&mut config.discovery.interval_secs, "RAEMOTE_DISCOVERY_INTERVAL_SECS");
     override_from_env(
@@ -489,6 +522,9 @@ pub fn validate(config: &Config) -> Result<()> {
     }
     if config.serve.rate_limit.max == 0 {
         errors.push("serve.rate_limit.max must be > 0".into());
+    }
+    if config.ssh.ssh_port == 0 {
+        errors.push("ssh.ssh_port must be > 0".into());
     }
     if config.discovery.interval_secs == 0 {
         errors.push("discovery.interval_secs must be > 0".into());
@@ -573,6 +609,12 @@ max_concurrent_streams = 100
 refill = 100
 interval_ms = 1000
 max = 1000
+
+[ssh]
+# Off by default. Pairing grants SSH access to every paired device; app port
+# scopes do not restrict SSH. Set ssh_port if sshd listens on another port.
+enabled = false
+ssh_port = 22
 
 [discovery]
 enabled = true
@@ -687,6 +729,28 @@ mod tests {
         // SAFETY: single-threaded test, no concurrent env access
         unsafe {
             std::env::remove_var("RAEMOTE_BIND_TTL_SECS");
+        }
+    }
+
+    #[test]
+    fn ssh_defaults_off_and_env_can_enable_it() {
+        let _guard = env_guard();
+        let config = Config::default();
+        assert!(!config.ssh.enabled);
+        assert_eq!(config.ssh.ssh_port, 22);
+        // SAFETY: guarded by ENV_LOCK, no concurrent env access
+        unsafe {
+            std::env::set_var("RAEMOTE_SSH_ENABLED", "true");
+            std::env::set_var("RAEMOTE_SSH_PORT", "2222");
+        }
+        let mut config = Config::default();
+        env_override(&mut config).unwrap();
+        assert!(config.ssh.enabled);
+        assert_eq!(config.ssh.ssh_port, 2222);
+        // SAFETY: single-threaded test, no concurrent env access
+        unsafe {
+            std::env::remove_var("RAEMOTE_SSH_ENABLED");
+            std::env::remove_var("RAEMOTE_SSH_PORT");
         }
     }
 
