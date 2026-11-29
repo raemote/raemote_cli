@@ -141,11 +141,11 @@ pub struct StatusResponse {
     #[serde(default)]
     pub endpoint_last_restart: Option<EndpointRestart>,
     /// Whether paired devices can currently open an SSH session.
-    #[serde(default)]
-    pub ssh_enabled: bool,
-    /// Loopback SSH port the daemon forwards to (0 on an older daemon).
-    #[serde(default)]
-    pub ssh_port: u16,
+    #[serde(default, alias = "ssh_enabled")]
+    pub sshd_enabled: bool,
+    /// Loopback sshd port the daemon forwards to (0 on an older daemon).
+    #[serde(default, alias = "ssh_port")]
+    pub sshd_port: u16,
 }
 
 /// One endpoint rebuild performed by the watchdog.

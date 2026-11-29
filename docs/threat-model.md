@@ -31,9 +31,9 @@ mode flag inside one protocol — is what keeps "may connect at all" apart from
 
 | | `raemote/bind/0` (`src/bind.rs`) | `raemote/0` (`src/http.rs`) | `raemote/ssh/0` (`src/ssh.rs`) |
 | --- | --- | --- | --- |
-| Accepts | any identity — pairing an unknown device is the point | only identities in `authorized_nodes` | only identities in `authorized_nodes`, and only when `[ssh] enabled = true` |
+| Accepts | any identity — pairing an unknown device is the point | only identities in `authorized_nodes` | only identities in `authorized_nodes`, and only when `[sshd] enabled = true` |
 | Refusal | never refused at accept; answers `OK` or `DENY <reason>` | closed with `401` before any stream is accepted | closed with `401` (unpaired) or `503` (SSH disabled) before any stream is accepted |
-| Exchange | one stream, one plain-text token line, then the connection is dropped | HTTP/1, multiplexed, for the life of the connection | one bidirectional byte stream for one SSH session, spliced to `127.0.0.1:<ssh_port>` |
+| Exchange | one stream, one plain-text token line, then the connection is dropped | HTTP/1, multiplexed, for the life of the connection | one bidirectional byte stream for one SSH session, spliced to `127.0.0.1:<sshd.port>` |
 | Limits | its own concurrency cap (`bind.max_concurrent_connections`, default 50) and a 10 s timeout | per-device concurrency cap and rate limit | one session per connection; counts as a live connection for the watchdog |
 
 The SSH ALPN does not implement SSH: it carries raw bytes between the paired
@@ -81,7 +81,7 @@ Why not one ALPN carrying a mode:
    registers, so adding or withholding a protocol later (a media channel, a
    pairing-only deployment) is a registration change, not a branch inside an
    existing protocol. SSH can be withheld entirely by leaving
-   `[ssh] enabled = false` — the ALPN is still registered, but every accept is
+   `[sshd] enabled = false` — the ALPN is still registered, but every accept is
    refused with `503` before a stream is opened.
 
 The cost is one extra handshake at pairing time — the bind connection is not
@@ -122,7 +122,7 @@ not to merge the ALPNs.
    inviter itself has: a request body naming wider ports is rejected with `400`,
    and a bodyless request (what the iOS app sends) inherits the inviter's
    scope exactly.
-9. **Optional SSH access, gated by pairing.** With `[ssh] enabled = true`, a
+9. **Optional SSH access, gated by pairing.** With `[sshd] enabled = true`, a
    paired device can open an SSH session over iroh to the machine's own
    `sshd`. Unpaired devices are refused before a stream is accepted, and SSH is
    off by default.
@@ -134,7 +134,7 @@ not to merge the ALPNs.
 - **A compromised paired device.** Anyone with an unlocked, paired phone has the
   same access that phone has — and no more than that device's scope allows, so
   a phone you restricted to two apps stays inside those two apps. **App port
-  scopes do not restrict SSH**: with `[ssh] enabled = true`, any paired device
+  scopes do not restrict SSH**: with `[sshd] enabled = true`, any paired device
   can reach the machine's SSH server, and whatever credentials/2FA that `sshd`
   requires still apply.
 - **A compromised or malicious server operator.** Raemote runs on the owner's

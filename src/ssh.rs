@@ -50,7 +50,7 @@ pub struct SshHandler {
 
 impl SshHandler {
     /// Build an SSH handler over shared auth/config. Config is read on every
-    /// accept so `ssh.enabled` / `ssh_port` take effect on the next session
+    /// accept so `sshd.enabled` / `sshd.port` take effect on the next session
     /// without an endpoint restart.
     pub fn new(
         auth: Arc<AuthState>,
@@ -75,12 +75,13 @@ impl Drop for SessionGuard {
     }
 }
 
-/// The loopback target for a given config, or `None` when SSH is disabled.
-fn ssh_target(config: &Config) -> Option<SocketAddr> {
+/// The loopback target for a given config, or `None` when sshd forwarding is
+/// disabled.
+fn sshd_target(config: &Config) -> Option<SocketAddr> {
     config
-        .ssh
+        .sshd
         .enabled
-        .then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, config.ssh.ssh_port)))
+        .then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, config.sshd.port)))
 }
 
 impl ProtocolHandler for SshHandler {
@@ -94,11 +95,11 @@ impl ProtocolHandler for SshHandler {
 
         let target = {
             let config = self.config.read().expect("config poisoned");
-            ssh_target(&config)
+            sshd_target(&config)
         };
         let Some(target) = target else {
-            tracing::warn!(node = %node.fmt_short(), "ssh connection refused: ssh is disabled");
-            connection.close(VarInt::from_u32(ERR_DISABLED), b"ssh disabled");
+            tracing::warn!(node = %node.fmt_short(), "ssh connection refused: sshd forwarding is disabled");
+            connection.close(VarInt::from_u32(ERR_DISABLED), b"sshd disabled");
             return Ok(());
         };
 
@@ -159,22 +160,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ssh_is_off_until_enabled() {
+    fn sshd_is_off_until_enabled() {
         let config = Config::default();
-        assert_eq!(ssh_target(&config), None);
+        assert_eq!(sshd_target(&config), None);
     }
 
     #[test]
-    fn ssh_target_is_loopback_with_the_configured_port() {
+    fn sshd_target_is_loopback_with_the_configured_port() {
         let mut config = Config::default();
-        config.ssh.enabled = true;
+        config.sshd.enabled = true;
         assert_eq!(
-            ssh_target(&config),
+            sshd_target(&config),
             Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 22)))
         );
-        config.ssh.ssh_port = 2222;
+        config.sshd.port = 2222;
         assert_eq!(
-            ssh_target(&config),
+            sshd_target(&config),
             Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 2222)))
         );
     }

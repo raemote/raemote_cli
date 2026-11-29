@@ -43,7 +43,7 @@ pub async fn run(target: &str) -> Result<()> {
         .with_context(|| {
             format!(
                 "could not reach {} over the SSH ALPN — is raemoted running with \
-                 ssh enabled, and is this machine paired? (see `raemote pair` \
+                 sshd enabled, and is this machine paired? (see `raemote pair` \
                  then `raemote connect <link>`)",
                 node.fmt_short()
             )

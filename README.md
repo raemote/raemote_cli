@@ -80,8 +80,8 @@ on your router, no separate `pigeons` tool). On the server, with an `sshd`
 listening on loopback:
 
 ```sh
-raemote config set ssh.enabled true
-raemote config set ssh.ssh_port 22   # optional; default 22
+raemote config set sshd.enabled true
+raemote config set sshd.port 22      # optional; default 22
 raemote reload
 ```
 
@@ -140,8 +140,8 @@ raemote stop | start | restart
   (`raemote config set bind.allow_ports 3000,8080` works too); a per-link
   `raemote pair --ports`/`--all` overrides it, and setting it alongside a
   pinned `token` keeps that link's restriction across restarts.
-- **SSH forwarding**: off by default; enable with `raemote config set ssh.enabled true`
-  and `raemote reload`. It reaches `127.0.0.1:<ssh.ssh_port>` on the server from
+- **SSH forwarding**: off by default; enable with `raemote config set sshd.enabled true`
+  and `raemote reload`. It reaches `127.0.0.1:<sshd.port>` on the server from
   any paired device. SSH deliberately ignores per-device app port scopes — see
   [SSH](#ssh) above.
 - **Long-lived pairing link**: pin a token in `~/.raemote/config.toml`

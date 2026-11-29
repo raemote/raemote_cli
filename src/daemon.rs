@@ -85,9 +85,9 @@ impl IpcHandler for DaemonState {
                     .read()
                     .expect("catalog poisoned")
                     .discovered_count();
-                let (server_name, ssh_enabled, ssh_port) = {
+                let (server_name, sshd_enabled, sshd_port) = {
                     let cfg = self.config.read().expect("config poisoned");
-                    (config::server_name(&cfg), cfg.ssh.enabled, cfg.ssh.ssh_port)
+                    (config::server_name(&cfg), cfg.sshd.enabled, cfg.sshd.port)
                 };
                 Response::Status(StatusResponse {
                     name: server_name,
@@ -129,8 +129,8 @@ impl IpcHandler for DaemonState {
                             reason: r.reason,
                             at_unix: r.at_unix,
                         }),
-                    ssh_enabled,
-                    ssh_port,
+                    sshd_enabled,
+                    sshd_port,
                 })
             }
             Request::GetToken => match self.auth.current_token_info() {
