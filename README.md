@@ -14,6 +14,13 @@ the same apps from any computer. No account, no VPN, no port forwarding: the
 connection is end-to-end encrypted and goes direct when it can, otherwise
 through a public relay.
 
+On the same LAN, raemoted publishes its iroh endpoint through iroh's mDNS
+local-address lookup (_irohv1._udp). Clients then have a direct path from the
+first dial instead of waiting for relay or public DNS discovery — useful when
+the internet path is slow or blocked. The iOS app consumes the same Bonjour
+records through the system resolver, so iOS asks for Local Network permission
+the first time it opens a paired server.
+
 Think of this as an encrypted, p2p connected and super easy to setup reverse proxy.
 
 <a href="https://testflight.apple.com/join/3AQeWyUR"><img src="https://github.com/raemote/raemote_cli/raw/main/testflight_badge.svg" alt="Available on TestFlight" height="64"></a>
@@ -61,6 +68,7 @@ browser, over the same encrypted tunnel as the phone app:
 ```sh
 raemote connect '<link from raemote pair>'   # pair this machine, open the web UI
 raemote connect                              # reopen the last server
+raemote connect mymachine_1                  # nickname or unique node-id prefix
 ```
 
 It serves the app list at `http://127.0.0.1:7788` (`--port <n>` moves it,
@@ -72,6 +80,21 @@ any other computer.
 
 The paired computer shows up in `raemote devices list` like any phone — give it
 a name, restrict it with `--ports`, revoke it when you're done.
+
+`connect` remembers every server it reaches (and the server's advertised name)
+in `~/.raemote/connector.json`. `raemote ssh` records the same history, so you
+can use a short nickname or any unique node-id prefix instead of the full
+64-character id:
+
+```sh
+raemote servers list                  # remembered servers, most recent first
+raemote servers rename 23f2 mymachine_1
+raemote connect mymachine_1
+```
+
+An exact nickname wins; otherwise a prefix is accepted only when it matches one
+server. A server's advertised name (for example `Living Room Mac`) works as a
+nickname too until you set an explicit one.
 
 ## SSH
 
@@ -90,22 +113,46 @@ Then, from a computer that is already paired with that server:
 ```sh
 raemote ssh '<server-node-id>'       # username defaults to $USER
 raemote ssh 'leo@<server-node-id>'
+raemote ssh 'leo@mymachine_1'        # same nickname/prefix history as connect
 ```
 
 This starts your system's `ssh` client against a temporary loopback port, so
 password prompts, SSH keys, ssh-agent and host handling all behave as usual —
 only the network hop is different. Pair this machine first with
 `raemote connect '<link from raemote pair>'`. The paired iOS app shows a
-dedicated **SSH Shell** button on the server screen too.
+dedicated **SSH Shell** button on the server screen too. Its **SSH Public Key**
+screen generates a Secure Enclave-backed ECDSA P-256 key and exports the
+OpenSSH public half; add that line to the target account's
+`~/.ssh/authorized_keys` using an existing shell or console. The app then uses
+the key for SSH and keeps password login as a fallback.
+
+For file transfer, use the same tunnel as an OpenSSH `ProxyCommand`:
+
+```sh
+# local -> remote
+scp -o ProxyCommand="raemote ssh --proxy <server-node-id>" \
+    -o NoHostAuthenticationForLocalhost=yes \
+    ./file.txt alice@127.0.0.1:/home/alice/
+
+# remote -> local
+scp -o ProxyCommand="raemote ssh --proxy <server-node-id>" \
+    -o NoHostAuthenticationForLocalhost=yes \
+    alice@127.0.0.1:/home/alice/file.txt ./
+```
+
+`raemote ssh --proxy` speaks SSH on stdin/stdout; it does not launch the system
+`ssh` client. `sftp` and `rsync -e "ssh -o ProxyCommand=..."` work the same way.
+The server needs no change: `raemoted` already carries raw SSH bytes.
 
 SSH is opt-in and all-or-nothing: every paired device can reach `sshd`, and
 per-app port allowlists do **not** restrict it. Only enable it for servers whose
 paired devices you trust with a shell.
 
-If a password-only client (the iOS app) says the password was rejected while
-`raemote ssh` logs in, check `AuthenticationMethods`: a **comma means all**
-methods are required (`publickey,password`), while a **space means any one**
-(`publickey password`). A password-only client cannot satisfy an AND list.
+If the iOS app's key login is rejected while `raemote ssh` works, check
+`AuthenticationMethods`: a **comma means all** methods are required
+(`publickey,password`), while a **space means any one** (`publickey
+password`). The iOS app can offer a key or a password, not both at once, so
+use key-only authentication for passwordless servers.
 
 ## Commands
 
@@ -113,7 +160,9 @@ methods are required (`publickey,password`), while a **space means any one**
 raemote status                        # running? how many apps found?
 raemote discover                      # rescan now (also runs every 30s)
 raemote connect [<uri|node-id>]       # browse this server's apps in a local web UI
-raemote ssh [user@]<node-id>         # SSH login over the iroh tunnel
+raemote ssh [--proxy] [user@]<node-id|nickname|prefix>  # --proxy for scp/sftp
+raemote servers list                  # remembered servers for connect/ssh
+raemote servers rename <id|prefix> <nickname>
 raemote apps list                     # what was found, plus manual entries
 raemote apps add <name> <port>        # pin an app discovery missed
 raemote apps hide <name|host:port>    # hide a false positive (unhide restores it)

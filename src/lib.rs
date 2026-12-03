@@ -25,7 +25,8 @@
 //! a single-instance guard. [`connector`] is the CLI's own local web client
 //! (`raemote connect`), pairing this machine and reverse-proxying a remote
 //! server's apps to `127.0.0.1`. [`ssh_client`] is the CLI-side `raemote ssh`
-//! login that hands a tunneled loopback port to the system `ssh` client.
+//! login that hands a tunneled loopback port to the system `ssh` client, or
+//! (`--proxy`) speaks SSH on stdio for use as an OpenSSH `ProxyCommand`.
 //! [`watchdog`] keeps the endpoint reachable by
 //! rebuilding it in place when iroh's relay task stalls.
 //!
@@ -56,6 +57,7 @@ pub mod iroh_stream;
 pub mod ipc;
 pub mod lock;
 pub mod logs;
+pub mod mdns;
 pub mod proxy;
 pub mod qr;
 pub mod service;

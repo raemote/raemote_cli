@@ -18,11 +18,11 @@
 //! its own — access control is the server's device authorization, keyed by
 //! this machine's `~/.raemote/client.key` identity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -88,7 +88,7 @@ pub async fn run(target: Option<&str>, port: u16, open: bool) -> Result<()> {
             node.fmt_short()
         )
     })?;
-    if let Err(err) = save_last(node, &info.name) {
+    if let Err(err) = remember_server(node, Some(&info.name)) {
         eprintln!("warning: could not remember this server: {err:#}");
     }
     let ports = Arc::new(AppPorts::new(node, port, state_path()?));
@@ -137,7 +137,7 @@ fn resolve_target(target: Option<&str>) -> Result<(EndpointId, Option<String>)> 
             let (node, token) = parse_bind_uri(uri)?;
             Ok((node, Some(token)))
         }
-        Some(s) => Ok((parse_node(s)?, None)),
+        Some(s) => Ok((resolve_server(s)?, None)),
         None => {
             let node = load_last().context(
                 "no server remembered — pass a raemote://bind?… URI (from \
@@ -149,11 +149,16 @@ fn resolve_target(target: Option<&str>) -> Result<(EndpointId, Option<String>)> 
 }
 
 // ---------------------------------------------------------------------------
-// Last-used server state
+// Known server state
 // ---------------------------------------------------------------------------
 
+/// The connector's persistent state: the last server opened by `connect`, the
+/// app-port assignments, and every server successfully reached by `connect` or
+/// `ssh`. The history lets both commands accept a nickname or a unique node-id
+/// prefix instead of the full 64-character node id.
 #[derive(Default, Serialize, Deserialize)]
-struct LastServer {
+struct ClientState {
+    #[serde(default)]
     node: String,
     #[serde(default)]
     name: Option<String>,
@@ -161,6 +166,38 @@ struct LastServer {
     /// servers running the same app name never share an origin.
     #[serde(default)]
     ports: HashMap<String, u16>,
+    /// Known servers keyed by their full node id. `connect` records the
+    /// server's display name; `ssh` records the node alone. A nickname is an
+    /// explicit local override set with `raemote servers rename`.
+    #[serde(default)]
+    servers: BTreeMap<String, KnownServer>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct KnownServer {
+    /// Explicit local nickname; unlike `name`, this is never overwritten by a
+    /// server's advertised display name.
+    #[serde(default)]
+    nickname: Option<String>,
+    /// The display name last advertised by the server.
+    #[serde(default)]
+    name: Option<String>,
+    /// Unix seconds of the last successful `connect`/`ssh` reach.
+    #[serde(default)]
+    last_used: u64,
+}
+
+/// A known server as shown by `raemote servers list`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerSummary {
+    /// Full server node id.
+    pub node: String,
+    /// Explicit local nickname, if one was set.
+    pub nickname: Option<String>,
+    /// The display name last advertised by the server.
+    pub server_name: Option<String>,
+    /// Unix seconds of the last successful reach; `0` means unknown.
+    pub last_used: u64,
 }
 
 fn state_path() -> Result<PathBuf> {
@@ -171,14 +208,30 @@ fn load_last() -> Option<EndpointId> {
     load_last_from(&state_path().ok()?)
 }
 
-fn read_state(path: &Path) -> Option<LastServer> {
+fn read_state(path: &Path) -> Option<ClientState> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    let mut state: ClientState = serde_json::from_str(&text).ok()?;
+    // Older state files only had the top-level last server. Fold it into the
+    // history so a nickname/prefix works immediately after upgrading.
+    if let Ok(node) = EndpointId::from_str(&state.node) {
+        let entry = state.servers.entry(node.to_string()).or_default();
+        if entry.name.is_none() {
+            entry.name = state.name.clone();
+        }
+    }
+    Some(state)
 }
 
-fn write_state(path: &Path, state: &LastServer) -> Result<()> {
+fn write_state(path: &Path, state: &ClientState) -> Result<()> {
     let json = serde_json::to_string_pretty(state)?;
-    std::fs::write(path, json).with_context(|| format!("failed to write {}", path.display()))?;
+    // A running `connect` and another `ssh` can update this file at the same
+    // time: publish atomically so a reader never sees a half-written file.
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, json).with_context(|| format!("failed to write {}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("failed to replace {}", path.display()));
+    }
     Ok(())
 }
 
@@ -186,19 +239,263 @@ fn load_last_from(path: &Path) -> Option<EndpointId> {
     EndpointId::from_str(&read_state(path)?.node).ok()
 }
 
-fn save_last(node: EndpointId, name: &str) -> Result<()> {
+pub(crate) fn remember_server(node: EndpointId, name: Option<&str>) -> Result<()> {
     let path = state_path()?;
     crate::identity::ensure_data_dir()?;
-    save_last_to(&path, node, name)
+    save_server_to(&path, node, name)
 }
 
-/// Remember the server, preserving any per-app port assignments already on
-/// disk (they are keyed by node, so another server's map round-trips too).
-fn save_last_to(path: &Path, node: EndpointId, name: &str) -> Result<()> {
+/// Record an SSH success in the shared history without changing which server a
+/// bare `raemote connect` reopens.
+pub(crate) fn remember_ssh_server(node: EndpointId) -> Result<()> {
+    let path = state_path()?;
+    crate::identity::ensure_data_dir()?;
+    update_server(&path, node, None, false)
+}
+
+/// Remember a successfully reached server, preserving its nickname and any
+/// per-app port assignments already on disk (they are keyed by node, so another
+/// server's map round-trips too). `name` updates the server-advertised display
+/// name; SSH has no info request, so it passes `None` and only records use.
+fn save_server_to(path: &Path, node: EndpointId, name: Option<&str>) -> Result<()> {
+    update_server(path, node, name, true)
+}
+
+fn update_server(
+    path: &Path,
+    node: EndpointId,
+    name: Option<&str>,
+    update_last: bool,
+) -> Result<()> {
     let mut state = read_state(path).unwrap_or_default();
-    state.node = node.to_string();
-    state.name = Some(name.to_string());
+    let key = node.to_string();
+    if update_last && state.node != key {
+        state.node = key.clone();
+        state.name = None;
+    }
+
+    let name = name.map(str::trim).filter(|name| !name.is_empty());
+    let entry = state.servers.entry(key).or_default();
+    if let Some(name) = name {
+        if update_last {
+            state.name = Some(name.to_string());
+        }
+        entry.name = Some(name.to_string());
+    }
+    entry.last_used = unix_now();
     write_state(path, &state)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Resolve a full node id, a nickname, or a unique prefix of either a nickname
+/// or node id from the local history. Exact nicknames (then server display
+/// names) win over prefixes; an ambiguous prefix is an error, never a guess.
+pub(crate) fn resolve_server(target: &str) -> Result<EndpointId> {
+    let target = target.trim();
+    if target.is_empty() {
+        anyhow::bail!("no server nickname or node-id prefix given");
+    }
+    // A complete id works even before it has ever been remembered and is
+    // never shadowed by a nickname.
+    if let Ok(node) = EndpointId::from_str(target) {
+        return Ok(node);
+    }
+    let state = read_state(&state_path()?).unwrap_or_default();
+    resolve_known(&state, target)
+}
+
+fn resolve_known(state: &ClientState, target: &str) -> Result<EndpointId> {
+    let wanted = target.to_ascii_lowercase();
+    let candidates: Vec<(&str, EndpointId, &KnownServer)> = state
+        .servers
+        .iter()
+        .filter_map(|(id, entry)| {
+            EndpointId::from_str(id)
+                .ok()
+                .map(|node| (id.as_str(), node, entry))
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        anyhow::bail!(
+            "no server remembered yet — pass a full node id, or reach one once \
+             with `raemote connect` / `raemote ssh`"
+        );
+    }
+
+    // An explicit nickname is a deliberate local choice, so it wins over a
+    // display name another server happens to advertise.
+    let exact_nickname: Vec<_> = candidates
+        .iter()
+        .filter(|(_, _, entry)| {
+            entry
+                .nickname
+                .as_deref()
+                .is_some_and(|nickname| nickname.eq_ignore_ascii_case(target))
+        })
+        .collect();
+    if !exact_nickname.is_empty() {
+        return one_candidate(target, exact_nickname);
+    }
+
+    let exact_name: Vec<_> = candidates
+        .iter()
+        .filter(|(_, _, entry)| {
+            entry
+                .name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(target))
+        })
+        .collect();
+    if !exact_name.is_empty() {
+        return one_candidate(target, exact_name);
+    }
+
+    // A node-id prefix is the least ambiguous short handle, so try it before
+    // nickname/display-name prefixes. A name that happens to start with the
+    // same characters must not create a false ambiguity.
+    let mut node_matches: BTreeMap<&str, (&str, EndpointId, &KnownServer)> = BTreeMap::new();
+    for candidate in &candidates {
+        let (id, _, _) = *candidate;
+        if id.to_ascii_lowercase().starts_with(&wanted) {
+            node_matches.insert(id, *candidate);
+        }
+    }
+    match node_matches.len() {
+        0 => {}
+        1 => return Ok(node_matches.into_values().next().expect("one match").1),
+        _ => return Err(ambiguous(target, node_matches.into_values().collect())),
+    }
+
+    let mut name_matches: BTreeMap<&str, (&str, EndpointId, &KnownServer)> = BTreeMap::new();
+    for candidate in &candidates {
+        let (id, _, entry) = *candidate;
+        let nickname_prefix = entry
+            .nickname
+            .as_deref()
+            .is_some_and(|nickname| nickname.to_ascii_lowercase().starts_with(&wanted));
+        let name_prefix = entry
+            .name
+            .as_deref()
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with(&wanted));
+        if nickname_prefix || name_prefix {
+            name_matches.insert(id, *candidate);
+        }
+    }
+
+    match name_matches.len() {
+        0 => anyhow::bail!(
+            "no known server matches {target:?}. Use a full node id, or run \
+             `raemote servers list` to see remembered names and prefixes."
+        ),
+        1 => Ok(name_matches.into_values().next().expect("one match").1),
+        _ => Err(ambiguous(target, name_matches.into_values().collect())),
+    }
+}
+
+fn one_candidate(
+    target: &str,
+    matches: Vec<&(&str, EndpointId, &KnownServer)>,
+) -> Result<EndpointId> {
+    match matches.as_slice() {
+        [(_, node, _)] => Ok(*node),
+        _ => Err(ambiguous(
+            target,
+            matches.into_iter().copied().collect(),
+        )),
+    }
+}
+
+fn ambiguous(target: &str, matches: Vec<(&str, EndpointId, &KnownServer)>) -> anyhow::Error {
+    let mut message = format!("{target:?} matches multiple servers:\n");
+    for (id, _, entry) in matches {
+        message.push_str(&format!("  {:<24} {}\n", server_label(id, entry), id));
+    }
+    message.push_str("Use a longer node-id prefix or give one a unique nickname (see `raemote servers list`).");
+    anyhow::anyhow!(message)
+}
+
+fn server_label<'a>(id: &'a str, entry: &'a KnownServer) -> &'a str {
+    entry
+        .nickname
+        .as_deref()
+        .or(entry.name.as_deref())
+        .unwrap_or(id)
+}
+
+/// List remembered servers, most recently used first. Read-only and safe when
+/// no server has been used yet.
+pub fn known_servers() -> Result<Vec<ServerSummary>> {
+    let state = read_state(&state_path()?).unwrap_or_default();
+    let mut servers: Vec<_> = state
+        .servers
+        .into_iter()
+        .map(|(node, entry)| ServerSummary {
+            node,
+            nickname: entry.nickname,
+            server_name: entry.name,
+            last_used: entry.last_used,
+        })
+        .collect();
+    servers.sort_by(|a, b| {
+        b.last_used
+            .cmp(&a.last_used)
+            .then_with(|| a.node.cmp(&b.node))
+    });
+    Ok(servers)
+}
+
+/// Set (or clear, with an empty nickname) the local nickname for a remembered
+/// server. The target can itself be a full id, a known name, or a unique
+/// prefix. Explicit nicknames must be unique (case-insensitively).
+pub fn rename_server(target: &str, nickname: &str) -> Result<ServerSummary> {
+    let path = state_path()?;
+    crate::identity::ensure_data_dir()?;
+    rename_server_in(&path, target, nickname)
+}
+
+fn rename_server_in(path: &Path, target: &str, nickname: &str) -> Result<ServerSummary> {
+    let target = target.trim();
+    if target.is_empty() {
+        anyhow::bail!("no server nickname or node-id prefix given");
+    }
+    let mut state = read_state(path).unwrap_or_default();
+    let node = match EndpointId::from_str(target) {
+        Ok(node) => node,
+        Err(_) => resolve_known(&state, target)?,
+    };
+    let key = node.to_string();
+    let nickname = nickname.trim();
+    if !nickname.is_empty()
+        && let Some((other, _)) = state.servers.iter().find(|(id, entry)| {
+            id.as_str() != key
+                && entry
+                    .nickname
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(nickname))
+        })
+    {
+        anyhow::bail!(
+            "nickname {nickname:?} is already used by {other}; nicknames must be unique"
+        );
+    }
+
+    let entry = state.servers.entry(key.clone()).or_default();
+    entry.nickname = (!nickname.is_empty()).then(|| nickname.to_string());
+    let summary = ServerSummary {
+        node: key,
+        nickname: entry.nickname.clone(),
+        server_name: entry.name.clone(),
+        last_used: entry.last_used,
+    };
+    write_state(path, &state)?;
+    Ok(summary)
 }
 
 // ---------------------------------------------------------------------------
@@ -207,7 +504,13 @@ fn save_last_to(path: &Path, node: EndpointId, name: &str) -> Result<()> {
 
 pub(crate) async fn build_endpoint() -> Result<Endpoint> {
     let secret = load_or_create_client_key()?;
-    let mut builder = Endpoint::builder(presets::N0).secret_key(secret);
+    let mut builder = Endpoint::builder(presets::N0)
+        // The CLI is a client: discover servers, but don't announce this
+        // machine's endpoint on every LAN it joins.
+        .address_lookup(
+            iroh_mdns_address_lookup::MdnsAddressLookup::builder().advertise(false),
+        )
+        .secret_key(secret);
 
     // Mirror the daemon's outbound-proxy and relay settings so a server that
     // is only reachable through a private relay (or a configured proxy) still
@@ -1553,11 +1856,119 @@ mod tests {
     fn state_roundtrips_and_tolerates_garbage() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("connector.json");
-        save_last_to(&path, node(7), "Mac mini").unwrap();
+        save_server_to(&path, node(7), Some("Mac mini")).unwrap();
         assert_eq!(load_last_from(&path), Some(node(7)));
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(load_last_from(&path), None);
         assert_eq!(load_last_from(&dir.path().join("missing.json")), None);
+    }
+
+    #[test]
+    fn known_servers_resolve_nicknames_and_unique_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.json");
+        save_server_to(&path, node(7), Some("Living Room Mac")).unwrap();
+        save_server_to(&path, node(8), Some("Office Mac")).unwrap();
+        let mut state = read_state(&path).unwrap();
+        state.servers.get_mut(&node(7).to_string()).unwrap().nickname = Some("mymachine_1".into());
+        write_state(&path, &state).unwrap();
+        let state = read_state(&path).unwrap();
+
+        assert_eq!(resolve_known(&state, "mymachine_1").unwrap(), node(7));
+        assert_eq!(resolve_known(&state, "MYMACHINE_1").unwrap(), node(7));
+        assert_eq!(resolve_known(&state, "living room").unwrap(), node(7));
+        let prefix = &node(8).to_string()[..12];
+        assert_eq!(resolve_known(&state, prefix).unwrap(), node(8));
+        assert_eq!(resolve_known(&state, &prefix.to_uppercase()).unwrap(), node(8));
+
+        assert!(resolve_known(&state, "nope").is_err());
+    }
+
+    #[test]
+    fn exact_nickname_wins_and_ambiguous_prefixes_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.json");
+        save_server_to(&path, node(7), Some("Mac")).unwrap();
+        save_server_to(&path, node(8), Some("Other")).unwrap();
+        let mut state = read_state(&path).unwrap();
+        state.servers.get_mut(&node(7).to_string()).unwrap().nickname = Some("mac-one".into());
+        state.servers.get_mut(&node(8).to_string()).unwrap().nickname = Some("mac-two".into());
+        write_state(&path, &state).unwrap();
+        let state = read_state(&path).unwrap();
+
+        // The exact explicit nickname beats the other server's display name.
+        assert_eq!(resolve_known(&state, "mac").unwrap(), node(7));
+        let err = resolve_known(&state, "mac-").unwrap_err().to_string();
+        assert!(err.contains("multiple servers"), "{err}");
+        assert!(err.contains(&node(7).to_string()), "{err}");
+        assert!(err.contains(&node(8).to_string()), "{err}");
+    }
+
+    #[test]
+    fn legacy_last_server_is_migrated_into_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.json");
+        let json = format!(
+            r#"{{"node":"{}","name":"Attic Mac","ports":{{}}}}"#,
+            node(11)
+        );
+        std::fs::write(&path, json).unwrap();
+        let state = read_state(&path).unwrap();
+        assert_eq!(resolve_known(&state, "attic").unwrap(), node(11));
+    }
+
+    #[test]
+    fn nickname_can_be_set_cleared_and_must_be_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.json");
+        save_server_to(&path, node(7), Some("Mac mini")).unwrap();
+        save_server_to(&path, node(8), Some("Office Mac")).unwrap();
+
+        let summary = rename_server_in(&path, &node(7).to_string(), "mymachine_1").unwrap();
+        assert_eq!(summary.nickname.as_deref(), Some("mymachine_1"));
+        assert_eq!(resolve_known(&read_state(&path).unwrap(), "mymachine_1").unwrap(), node(7));
+
+        let err = rename_server_in(&path, &node(8).to_string(), "MYMACHINE_1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already used"), "{err}");
+
+        let summary = rename_server_in(&path, "mymachine_1", "").unwrap();
+        assert_eq!(summary.nickname, None);
+        // Clearing falls back to the server-advertised name.
+        let full_node = summary.node;
+        assert_eq!(
+            resolve_known(&read_state(&path).unwrap(), &full_node).unwrap(),
+            node(7)
+        );
+    }
+
+    #[test]
+    fn remembering_a_server_keeps_its_nickname_but_updates_the_display_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.json");
+        save_server_to(&path, node(7), Some("Old name")).unwrap();
+        rename_server_in(&path, &node(7).to_string(), "mymachine_1").unwrap();
+        save_server_to(&path, node(7), Some("New name")).unwrap();
+
+        let state = read_state(&path).unwrap();
+        let entry = state.servers.get(&node(7).to_string()).unwrap();
+        assert_eq!(entry.nickname.as_deref(), Some("mymachine_1"));
+        assert_eq!(entry.name.as_deref(), Some("New name"));
+        assert!(entry.last_used > 0);
+    }
+
+    #[test]
+    fn ssh_history_does_not_change_the_bare_connect_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.json");
+        save_server_to(&path, node(7), Some("Connect default")).unwrap();
+        update_server(&path, node(8), None, false).unwrap();
+
+        let state = read_state(&path).unwrap();
+        assert_eq!(load_last_from(&path), Some(node(7)));
+        assert_eq!(state.name.as_deref(), Some("Connect default"));
+        assert!(state.servers.contains_key(&node(8).to_string()));
     }
 
     #[test]
@@ -1604,12 +2015,12 @@ mod tests {
     fn state_preserves_app_ports_when_remembering_a_server() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("connector.json");
-        save_last_to(&path, node(7), "Mac mini").unwrap();
+        save_server_to(&path, node(7), Some("Mac mini")).unwrap();
         let mut state = read_state(&path).unwrap();
         state.ports.insert(format!("{}/wiki", node(7)), 7791);
         write_state(&path, &state).unwrap();
 
-        save_last_to(&path, node(7), "Mac mini renamed").unwrap();
+        save_server_to(&path, node(7), Some("Mac mini renamed")).unwrap();
         let state = read_state(&path).unwrap();
         assert_eq!(state.ports.get(&format!("{}/wiki", node(7))), Some(&7791));
         assert_eq!(state.name.as_deref(), Some("Mac mini renamed"));

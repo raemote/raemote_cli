@@ -48,8 +48,8 @@ enum Commands {
     },
     /// Pair with a server and browse its apps in a local web UI
     Connect {
-        /// `raemote://bind?…` pairing URI, or the node id of a paired server
-        /// (defaults to the last server this command used)
+        /// `raemote://bind?…` pairing URI, a node id, a unique prefix, or a
+        /// nickname (defaults to the last server this command used)
         target: Option<String>,
         /// Port for the app list (every app serves on its own port, 7790+)
         #[arg(long, default_value_t = raemote::connector::DEFAULT_PORT)]
@@ -60,8 +60,17 @@ enum Commands {
     },
     /// Open an SSH login to a paired server over the iroh tunnel
     Ssh {
-        /// `[user@]<node-id>` — the user defaults to `$USER`
+        /// `[user@]<node-id|nickname|prefix>` — the user defaults to `$USER`
         target: String,
+        /// Speak the SSH protocol on stdin/stdout instead of launching `ssh`.
+        /// This is the ProxyCommand mode used by scp, sftp and rsync.
+        #[arg(long)]
+        proxy: bool,
+    },
+    /// List or name servers remembered by `connect` and `ssh`
+    Servers {
+        #[command(subcommand)]
+        command: ServersCommands,
     },
     /// Manage paired devices
     #[command(alias = "authorized")]
@@ -153,6 +162,24 @@ enum DevicesCommands {
 }
 
 #[derive(Subcommand)]
+enum ServersCommands {
+    /// List remembered servers, most recently used first
+    List {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set (or clear, with "") a server's local nickname
+    #[command(alias = "nickname")]
+    Rename {
+        /// Full node id, unique prefix, or current nickname
+        target: String,
+        /// New nickname (use "" to clear it)
+        nickname: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum ServiceCommands {
     /// Install the daemon as a system service
     Install,
@@ -223,7 +250,13 @@ async fn main() -> Result<()> {
         Commands::Connect { target, port, no_open } => {
             raemote::connector::run(target.as_deref(), port, !no_open).await
         }
-        Commands::Ssh { target } => raemote::ssh_client::run(&target).await,
+        Commands::Ssh { target, proxy } => raemote::ssh_client::run(&target, proxy).await,
+        Commands::Servers { command } => match command {
+            ServersCommands::List { json } => cmd_servers_list(json),
+            ServersCommands::Rename { target, nickname } => {
+                cmd_servers_rename(&target, &nickname)
+            }
+        },
         Commands::Devices { command } => match command {
             DevicesCommands::List { json } => cmd_devices_list(json).await,
             DevicesCommands::Rename { node_id, name } => cmd_devices_rename(&node_id, &name).await,
@@ -501,6 +534,55 @@ async fn cmd_pair(
         Response::Error(message) => Err(anyhow::anyhow!("{message}")),
         resp => Err(anyhow::anyhow!("unexpected response: {resp:?}")),
     }
+}
+
+fn cmd_servers_list(json: bool) -> Result<()> {
+    let servers = raemote::connector::known_servers()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&servers)?);
+        return Ok(());
+    }
+    if servers.is_empty() {
+        println!("no servers remembered yet");
+        println!("Use `raemote connect <link>` or `raemote ssh <node-id>` once to remember one.");
+        return Ok(());
+    }
+
+    println!("{} remembered server(s):", servers.len());
+    println!("  {:<24} {:<16} NODE ID", "NAME", "LAST USED");
+    for server in servers {
+        let label = match (&server.nickname, &server.server_name) {
+            (Some(nickname), Some(name)) if nickname != name => {
+                format!("{nickname} ({name})")
+            }
+            (Some(nickname), _) => nickname.clone(),
+            (None, Some(name)) => name.clone(),
+            (None, None) => "-".to_string(),
+        };
+        let last_used = if server.last_used == 0 {
+            "unknown".to_string()
+        } else {
+            humanize_unix(server.last_used)
+        };
+        println!("  {label:<24} {last_used:<16} {}", server.node);
+    }
+    println!();
+    println!("`connect` and `ssh` accept a nickname or any unique node-id prefix.");
+    Ok(())
+}
+
+fn cmd_servers_rename(target: &str, nickname: &str) -> Result<()> {
+    let server = raemote::connector::rename_server(target, nickname)?;
+    if nickname.trim().is_empty() {
+        println!("cleared the nickname for {}", server.node);
+    } else {
+        println!(
+            "named {} {:?}; `raemote connect` and `raemote ssh` can now use it",
+            server.node,
+            nickname.trim()
+        );
+    }
+    Ok(())
 }
 
 async fn cmd_devices_list(json: bool) -> Result<()> {
@@ -1652,4 +1734,44 @@ async fn cmd_apps_unhide(target: &str) -> Result<()> {
     .await?;
     println!("unhid {key}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_accepts_a_proxy_flag() {
+        let cli = Cli::parse_from(["raemote", "ssh", "--proxy", "node-id"]);
+        match cli.command {
+            Commands::Ssh { target, proxy } => {
+                assert_eq!(target, "node-id");
+                assert!(proxy);
+            }
+            _ => panic!("expected the ssh command"),
+        }
+    }
+
+    #[test]
+    fn ssh_proxy_defaults_to_off() {
+        let cli = Cli::parse_from(["raemote", "ssh", "node-id"]);
+        match cli.command {
+            Commands::Ssh { proxy, .. } => assert!(!proxy),
+            _ => panic!("expected the ssh command"),
+        }
+    }
+
+    #[test]
+    fn servers_nickname_is_an_alias_for_rename() {
+        let cli = Cli::parse_from(["raemote", "servers", "nickname", "23f2", "mymachine_1"]);
+        match cli.command {
+            Commands::Servers {
+                command: ServersCommands::Rename { target, nickname },
+            } => {
+                assert_eq!(target, "23f2");
+                assert_eq!(nickname, "mymachine_1");
+            }
+            _ => panic!("expected `servers rename`"),
+        }
+    }
 }

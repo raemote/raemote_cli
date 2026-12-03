@@ -342,7 +342,8 @@ struct RunningNode {
 /// Called at startup and again by the watchdog: the same secret key means the
 /// same node id, so paired devices keep working across a rebuild.
 async fn bind_endpoint(cfg: &Config, secret_key: &iroh::SecretKey) -> Result<Endpoint> {
-    let mut builder = Endpoint::builder(presets::N0);
+    let advertised_ports = crate::mdns::AdvertisedPorts::new();
+    let mut builder = Endpoint::builder(presets::N0).address_lookup(advertised_ports.lookup());
     // A configured private relay replaces N0's default relay map; the preset
     // otherwise pins endpoint relay discovery to the default N0 set.
     if let Some(relay) = &cfg.network.relay_url {
@@ -360,6 +361,7 @@ async fn bind_endpoint(cfg: &Config, secret_key: &iroh::SecretKey) -> Result<End
         builder = builder.proxy_url(proxy);
     }
     let endpoint = builder.secret_key(secret_key.clone()).bind().await?;
+    advertised_ports.update(&endpoint);
 
     tracing::info!("node id: {}", endpoint.id());
     tracing::info!("addr: {:?}", endpoint.addr());
