@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -126,6 +127,27 @@ enum Commands {
         #[arg(long)]
         verbose: bool,
     },
+    /// Download and run the official installer to update raemote
+    Update {
+        /// Only check for a newer release; do not install anything
+        #[arg(long)]
+        check: bool,
+        /// Print machine-readable JSON (passed through to install.sh when installing)
+        #[arg(long)]
+        json: bool,
+        /// Pin a release tag instead of the latest release (when installing)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Release source: auto, gitee, or github
+        #[arg(long, default_value = "auto")]
+        source: String,
+        /// Restart the daemon now instead of waiting for live sessions to end
+        #[arg(long)]
+        restart_now: bool,
+        /// Update a non-default install directory without asking first
+        #[arg(long)]
+        no_confirm: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -185,6 +207,21 @@ enum ServiceCommands {
     Install,
     /// Uninstall the daemon service
     Uninstall,
+    /// Restart the installed service now (drops live connections)
+    Restart,
+    /// Activate newly installed binaries, waiting for live sessions to end
+    /// first (used by install.sh so an upgrade never cuts its own SSH session)
+    Activate {
+        /// Wait this long for live sessions to end (0 = restart now)
+        #[arg(long, default_value_t = 900)]
+        grace_secs: u64,
+        /// Detach into a new session so the worker survives an SSH disconnect
+        #[arg(long, hide = true)]
+        daemonize: bool,
+        /// Restore these binaries if the new daemon fails to start
+        #[arg(long, value_name = "DIR")]
+        backup_dir: Option<PathBuf>,
+    },
     /// Show service status
     Status,
 }
@@ -233,10 +270,61 @@ enum AppsCommands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // The update worker is deliberately detached: `install.sh` starts it from
+    // an SSH session that is served by the very daemon being replaced. A
+    // SIGHUP when that session ends must not kill the worker halfway through
+    // the swap. This runs before Tokio starts any threads, so the fork used
+    // when this process is already a process-group leader is safe.
+    if let Commands::Service {
+        command: ServiceCommands::Activate {
+            daemonize: true, ..
+        },
+    } = &cli.command
+    {
+        detach_session();
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to start the async runtime")?
+        .block_on(run(cli))
+}
+
+/// Leave the controlling terminal and become a session leader.
+///
+/// `setsid(2)` fails when the process is already a process-group leader — the
+/// usual case when a shell runs a command in the foreground. Forking once makes
+/// the child eligible; the parent exits immediately so the caller (and the SSH
+/// session) is not held open. This is a best effort: the worker also ignores
+/// SIGHUP through `nohup`, and even without a new session the install has
+/// already swapped the binaries, so a later service start picks them up.
+#[cfg(unix)]
+fn detach_session() {
+    // SAFETY: this runs at the start of `main`, before the Tokio runtime or any
+    // other thread exists. The child continues with a single-threaded copy of
+    // the process; the parent exits without running duplicated destructors.
+    unsafe {
+        if libc::setsid() == -1 {
+            match libc::fork() {
+                -1 => {}
+                0 => {
+                    let _ = libc::setsid();
+                }
+                _ => libc::_exit(0),
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn detach_session() {}
+
+async fn run(cli: Cli) -> Result<()> {
+    maybe_notify_update(&cli.command).await;
     match cli.command {
         Commands::Status { json } => cmd_status(json).await,
         Commands::Reload => cmd_reload().await,
@@ -270,6 +358,12 @@ async fn main() -> Result<()> {
         Commands::Service { command } => match command {
             ServiceCommands::Install => cmd_service_install(),
             ServiceCommands::Uninstall => cmd_service_uninstall(),
+            ServiceCommands::Restart => cmd_service_restart(),
+            ServiceCommands::Activate {
+                grace_secs,
+                backup_dir,
+                ..
+            } => cmd_service_activate(grace_secs, backup_dir).await,
             ServiceCommands::Status => cmd_service_status(),
         },
         Commands::Start => cmd_start(),
@@ -293,6 +387,14 @@ async fn main() -> Result<()> {
         Commands::Discover { json, verbose } => cmd_discover(json, verbose).await,
         Commands::Logs { lines, follow } => cmd_logs(lines, follow).await,
         Commands::Doctor { json, verbose } => cmd_doctor(json, verbose).await,
+        Commands::Update {
+            check,
+            json,
+            tag,
+            source,
+            restart_now,
+            no_confirm,
+        } => cmd_update(check, json, tag, source, restart_now, no_confirm).await,
     }
 }
 
@@ -333,6 +435,237 @@ fn daemon_running() -> bool {
     }
 }
 
+/// Version recorded by the running daemon in `daemon.json`.
+///
+/// Only meaningful while [`daemon_running`] is true; a daemon killed without
+/// cleanup leaves the file behind.
+fn running_daemon_version() -> Option<String> {
+    let path = ipc::daemon_json_path().ok()?;
+    ipc::read_daemon_json(&path).ok().map(|info| info.version)
+}
+
+fn update_check_disabled() -> bool {
+    matches!(
+        std::env::var("RAEMOTE_NO_UPDATE_CHECK").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
+/// Show a once-a-day update hint without slowing down ordinary commands.
+///
+/// The network is only touched when the cache says the daily check is due; a
+/// failed check retries after an hour. The notice goes to stderr so `--json`
+/// output on stdout stays clean.
+async fn maybe_notify_update(command: &Commands) {
+    if update_check_disabled()
+        || matches!(command, Commands::Update { .. })
+        || matches!(
+            command,
+            Commands::Service {
+                command: ServiceCommands::Activate { .. }
+            }
+        )
+    {
+        return;
+    }
+
+    let Ok(path) = raemote::update::cache_path() else {
+        return;
+    };
+    let now = unix_now();
+    let current = raemote::update::current_version();
+    let mut cache = raemote::update::load_cache(&path);
+
+    if raemote::update::is_due(&cache, now) {
+        match raemote::update::fetch_latest_version("auto").await {
+            Ok((latest, _source)) => raemote::update::record_success(&mut cache, &latest, now),
+            Err(_) => raemote::update::record_failure(&mut cache, now),
+        }
+        let _ = raemote::update::save_cache(&path, &cache);
+    }
+
+    let Some(latest) = cache.latest_version.as_deref() else {
+        return;
+    };
+    if !raemote::update::is_newer(latest, current)
+        || cache.notified_version.as_deref() == Some(latest)
+    {
+        return;
+    }
+
+    let latest = latest.to_string();
+    raemote::update::mark_notified(&mut cache, &latest);
+    let _ = raemote::update::save_cache(&path, &cache);
+    eprintln!("raemote {latest} is available (you have {current}); run `raemote update`.");
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Whether `dir` is the installer's official default (`$HOME/.local/bin`).
+fn is_default_bin_dir_with_home(dir: &Path, home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    same_path(dir, &home.join(".local").join("bin"))
+}
+
+fn is_default_bin_dir(dir: &Path) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    is_default_bin_dir_with_home(dir, home.as_deref())
+}
+
+/// Whether this user can create a file in `dir` — the permission install.sh's
+/// stage-and-rename needs.
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(
+        ".raemote-write-test-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Ask before updating a directory that is not the installer's default.
+fn confirm_custom_bin_dir(dir: &Path) -> Result<bool> {
+    use std::io::{IsTerminal, Write};
+
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "raemote is installed in {} (not the default ~/.local/bin).\n\
+             Re-run with `raemote update --no-confirm` to update that directory without a prompt.",
+            dir.display()
+        );
+    }
+
+    eprint!(
+        "raemote is installed in {} (not the default ~/.local/bin).\n\
+         Update the binaries in this directory? [y/N] ",
+        dir.display()
+    );
+    std::io::stderr().flush().ok();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
+async fn cmd_update(
+    check: bool,
+    json: bool,
+    tag: Option<String>,
+    source: String,
+    restart_now: bool,
+    no_confirm: bool,
+) -> Result<()> {
+    if !matches!(source.as_str(), "auto" | "gitee" | "github") {
+        anyhow::bail!("invalid --source '{source}' (expected auto|gitee|github)");
+    }
+
+    let exe = std::env::current_exe().context("failed to find the current executable")?;
+    let bin_dir = exe.parent().context("failed to find the install directory")?;
+    let custom_bin_dir = !is_default_bin_dir(bin_dir);
+    if !check && custom_bin_dir && !dir_is_writable(bin_dir) {
+        anyhow::bail!(
+            "raemote is installed in {} (not the default ~/.local/bin), and this user cannot write to that directory.\n\
+             Reinstall into the default directory with:\n  curl -fsSL https://github.com/raemote/raemote_cli/raw/main/install.sh | sh\n\
+             (or run `raemote update` as a user who can write there)",
+            bin_dir.display()
+        );
+    }
+
+    let release = match raemote::update::check_for_update(&source).await {
+        Ok(release) => Some(release),
+        Err(err) if check => return Err(err),
+        Err(err) => {
+            eprintln!(
+                "warning: could not check the latest release ({err:#}); \
+                 letting the installer resolve it"
+            );
+            None
+        }
+    };
+
+    if check {
+        let release = release.expect("a failed check returned above");
+        if json {
+            println!("{}", serde_json::to_string(&release)?);
+        } else {
+            println!("current: {}", release.current);
+            println!("latest : {}", release.latest);
+            if release.update_available {
+                println!("update available — run `raemote update`");
+            } else {
+                println!("up to date");
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(release) = &release
+        && !release.update_available
+        && tag.is_none()
+    {
+        if json {
+            println!("{}", serde_json::to_string(release)?);
+        } else {
+            println!("raemote {} is already the latest version", release.current);
+        }
+        return Ok(());
+    }
+
+    if custom_bin_dir {
+        if no_confirm {
+            eprintln!(
+                "note: updating {} (not the default ~/.local/bin; --no-confirm)",
+                bin_dir.display()
+            );
+        } else if !confirm_custom_bin_dir(bin_dir)? {
+            eprintln!("update cancelled; nothing was changed");
+            return Ok(());
+        }
+    }
+
+    let temp = raemote::update::UpdateTempDir::new()?;
+    let script = temp.path().join("install.sh");
+    let url = raemote::update::download_install_script(&source, &script).await?;
+    eprintln!("using installer from {url}");
+    raemote::update::run_installer(
+        &script,
+        bin_dir,
+        &source,
+        tag.as_deref(),
+        restart_now,
+        json,
+    )
+    .await?;
+
+    if let Some(release) = release
+        && let Ok(path) = raemote::update::cache_path()
+    {
+        let mut cache = raemote::update::load_cache(&path);
+        raemote::update::record_success(&mut cache, &release.latest, unix_now());
+        raemote::update::mark_notified(&mut cache, &release.latest);
+        let _ = raemote::update::save_cache(&path, &cache);
+    }
+    Ok(())
+}
+
 async fn ipc_request(req: Request) -> Result<Response> {
     let token = load_ipc_token()?;
     let socket = ipc::socket_path()?;
@@ -350,18 +683,44 @@ async fn cmd_status(json: bool) -> Result<()> {
         std::process::exit(1);
     }
     match ipc_request(Request::Status).await? {
-        Response::Status(s) => {
+        Response::Status(mut s) => {
+            // An older daemon does not send its version in StatusResponse; its
+            // daemon.json still records it. Comparing that with this binary's
+            // version is what makes a deferred upgrade visible instead of
+            // looking like it silently did nothing.
+            if s.version.is_empty() {
+                s.version = running_daemon_version().unwrap_or_default();
+            }
+            let binary_version = env!("CARGO_PKG_VERSION");
+            let update_pending = !s.version.is_empty() && s.version != binary_version;
             if json {
-                println!("{}", serde_json::to_string(&s)?);
+                let mut value = serde_json::to_value(&s)?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("binary_version".into(), binary_version.into());
+                    obj.insert("update_pending".into(), update_pending.into());
+                }
+                println!("{}", serde_json::to_string(&value)?);
                 return Ok(());
             }
             println!("name       : {}", s.name);
             println!("node id    : {}", s.node_id);
+            if update_pending {
+                println!(
+                    "version    : {} running, {} installed (update pending — it activates \
+                     when no device is connected; 'raemote service restart' applies now)",
+                    s.version, binary_version
+                );
+            } else {
+                println!("version    : {binary_version}");
+            }
             println!("uptime     : {}s", s.uptime_secs);
             println!("config     : {}", s.config_path);
             println!("paired     : {} device(s)", s.authorized_count);
             println!("connected  : {} live connection(s)", s.active_connections);
-            println!("limiters   : {} cached (one per connected device)", s.cached_limiters);
+            println!(
+                "limiters   : {} cached (one per connected device)",
+                s.cached_limiters
+            );
             println!("discovered : {} app(s)", s.discovered_count);
             if s.sshd_enabled {
                 println!("sshd       : enabled (127.0.0.1:{})", s.sshd_port);
@@ -370,7 +729,10 @@ async fn cmd_status(json: bool) -> Result<()> {
             }
             match s.token_expires_at_unix {
                 Some(exp) if exp > unix_now() => {
-                    println!("pairing    : expires in {}", humanize_duration(exp - unix_now()))
+                    println!(
+                        "pairing    : expires in {}",
+                        humanize_duration(exp - unix_now())
+                    )
                 }
                 _ => println!("pairing    : no active token (run `raemote pair`)"),
             }
@@ -379,7 +741,9 @@ async fn cmd_status(json: bool) -> Result<()> {
             }
             match s.relay_connected {
                 Some(true) => println!("relay state: connected"),
-                Some(false) => println!("relay state: not connected (watchdog will rebuild if it lasts)"),
+                Some(false) => {
+                    println!("relay state: not connected (watchdog will rebuild if it lasts)")
+                }
                 None => println!("relay state: selecting a relay"),
             }
             match &s.endpoint_last_restart {
@@ -860,7 +1224,10 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
     // Daemon reachability (also gives us the counts used below).
     if daemon_running() {
         match ipc_request(Request::Status).await? {
-            Response::Status(s) => {
+            Response::Status(mut s) => {
+                if s.version.is_empty() {
+                    s.version = running_daemon_version().unwrap_or_default();
+                }
                 checks.push(Check::ok("daemon", "running"));
                 status = Some(s);
             }
@@ -970,6 +1337,23 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
 
     // Daemon-derived checks.
     if let Some(s) = &status {
+        let binary_version = env!("CARGO_PKG_VERSION");
+        if !s.version.is_empty() && s.version != binary_version {
+            checks.push(
+                Check::warn(
+                    "version",
+                    format!(
+                        "daemon {} is running, {} is installed",
+                        s.version, binary_version
+                    ),
+                )
+                .with_hint(
+                    "apply the update now with `raemote service restart`, or wait for it \
+                     to activate when no device is connected",
+                ),
+            );
+        }
+
         if s.authorized_count == 0 {
             checks.push(
                 Check::warn("paired devices", "none yet")
@@ -1176,19 +1560,11 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
 }
 
 fn cmd_service_install() -> Result<()> {
-    // Detect platform
-    #[cfg(target_os = "macos")]
-    {
-        raemote::service::launchd::install()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        raemote::service::systemd::install()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err(anyhow::anyhow!("service install is only supported on macOS and Linux"))
-    }
+    raemote::service::install()
+}
+
+fn cmd_service_restart() -> Result<()> {
+    raemote::service::restart()
 }
 
 fn cmd_service_uninstall() -> Result<()> {
@@ -1217,7 +1593,530 @@ fn cmd_service_status() -> Result<()> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        Err(anyhow::anyhow!("service status is only supported on macOS and Linux"))
+        Err(anyhow::anyhow!(
+            "service status is only supported on macOS and Linux"
+        ))
+    }
+}
+
+/// How long the activation worker waits for the restarted daemon to answer.
+const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Last modified time of the running CLI file. A second install that replaces
+/// the binaries changes this, which lets the older worker step aside instead
+/// of restarting (or rolling back) the newer install.
+fn binary_stamp() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let meta = std::fs::metadata(exe).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}:{:?}",
+            meta.dev(),
+            meta.ino(),
+            meta.modified().ok()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified().ok().map(|t| format!("{t:?}"))
+    }
+}
+
+fn binary_replaced(stamp: &Option<String>) -> bool {
+    binary_stamp() != *stamp
+}
+
+/// Wait for the in-process update lock. Re-running the installer while an
+/// earlier update is still waiting is normal; the newer worker must not fight
+/// the older one for the same daemon.
+async fn acquire_update_lock(
+    path: &Path,
+    stamp: &Option<String>,
+) -> Result<Option<raemote::lock::InstanceLock>> {
+    const MAX_WAIT: Duration = Duration::from_secs(1800);
+    let start = Instant::now();
+    let mut announced = false;
+    loop {
+        if binary_replaced(stamp) {
+            eprintln!(
+                "  a newer install replaced the binaries while waiting for the update lock; \
+                 leaving activation to it"
+            );
+            return Ok(None);
+        }
+        if let Some(lock) = raemote::lock::acquire_at(path)? {
+            return Ok(Some(lock));
+        }
+        if start.elapsed() >= MAX_WAIT {
+            anyhow::bail!(
+                "another raemote update is still in progress after 30 minutes; \
+                 check ~/.raemote/update.log"
+            );
+        }
+        if !announced {
+            eprintln!("  another update worker is active; waiting for it to finish");
+            announced = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// What the activation worker saw at the end of its wait.
+enum ActivationOutcome {
+    Ready(String),
+    WrongVersion(String),
+    Superseded,
+    Down,
+}
+
+/// State captured while waiting for live sessions to end.
+struct IdleWait {
+    active: usize,
+    forced: bool,
+    waited: Duration,
+    superseded: bool,
+}
+
+/// Everything a failed activation needs to report and roll back.
+struct ActivationFailure<'a> {
+    status_path: &'a Path,
+    installed_version: &'a str,
+    previous_version: Option<&'a str>,
+    started_at: u64,
+    wait: &'a IdleWait,
+    backup_dir: Option<&'a Path>,
+    binary_stamp: &'a Option<String>,
+}
+
+/// Activate newly installed binaries: wait for live sessions to end, restart
+/// the service, verify the new daemon is running, and roll back if it is not.
+///
+/// `install.sh` runs this detached when an upgrade would otherwise cut the SSH
+/// session that started it. The wait is the key part: the old daemon keeps
+/// serving until every device has disconnected, so the install completes with
+/// no interruption; the restart then happens afterwards. A grace period
+/// bounds the wait in case a device stays connected (the CLI default is 15
+/// minutes; `--grace-secs 0` restarts immediately).
+async fn cmd_service_activate(grace_secs: u64, backup_dir: Option<PathBuf>) -> Result<()> {
+    let stamp = binary_stamp();
+    let data_dir = raemote::identity::ensure_data_dir()?;
+    let lock_path = data_dir.join("update.lock");
+    let Some(_lock) = acquire_update_lock(&lock_path, &stamp).await? else {
+        return Ok(());
+    };
+
+    let installed_version = env!("CARGO_PKG_VERSION").to_string();
+    let status_path = data_dir.join("update-status.json");
+    // A crashed worker must not leave an old success behind: a stale file would
+    // make the next install look like it completed.
+    let _ = std::fs::remove_file(&status_path);
+    let started_at = unix_now();
+
+    let previous_version = if daemon_running() {
+        running_daemon_version()
+    } else {
+        None
+    };
+
+    eprintln!("raemote update: activating {installed_version}");
+    if let Some(previous) = &previous_version
+        && previous != &installed_version
+    {
+        eprintln!("  running daemon: {previous}");
+    }
+
+    let wait = wait_for_idle(Duration::from_secs(grace_secs), &stamp).await;
+    if wait.superseded {
+        eprintln!("  a newer install replaced the binaries while this worker waited; leaving activation to it");
+        write_superseded_status(
+            &status_path,
+            &installed_version,
+            previous_version.as_deref(),
+            started_at,
+            &wait,
+        );
+        return Ok(());
+    }
+    if wait.forced {
+        eprintln!(
+            "  {} live session(s) still connected after {}; restarting anyway",
+            wait.active,
+            humanize_duration(wait.waited.as_secs())
+        );
+    } else if wait.waited.as_secs() > 0 {
+        eprintln!(
+            "  live sessions ended after {}",
+            humanize_duration(wait.waited.as_secs())
+        );
+    }
+
+    let failure = ActivationFailure {
+        status_path: &status_path,
+        installed_version: &installed_version,
+        previous_version: previous_version.as_deref(),
+        started_at,
+        wait: &wait,
+        backup_dir: backup_dir.as_deref(),
+        binary_stamp: &stamp,
+    };
+
+    // Someone may have applied the update while we waited (for example with
+    // `raemote service restart`). Do not restart a second time in that case.
+    if daemon_running()
+        && running_daemon_version().as_deref() == Some(installed_version.as_str())
+        && raemote::service::is_active()
+    {
+        eprintln!("  daemon is already running {installed_version}");
+        write_update_status(
+            &status_path,
+            &serde_json::json!({
+                "ok": true,
+                "version": installed_version,
+                "previous_version": previous_version,
+                "started_at_unix": started_at,
+                "activated_at_unix": unix_now(),
+                "waited_secs": wait.waited.as_secs(),
+                "active_connections": wait.active,
+                "forced": wait.forced,
+                "rolled_back": false,
+                "message": format!("daemon {installed_version} is already running"),
+            }),
+        );
+        return Ok(());
+    }
+
+    // A daemon started by hand is not owned by launchd/systemd. Stop it first
+    // so the service manager can start its own instance instead of losing the
+    // single-instance lock race and retrying forever.
+    if daemon_running() && !raemote::service::is_active() {
+        eprintln!("  stopping the unmanaged daemon ...");
+        if let Err(err) = ipc_request(Request::Shutdown).await {
+            eprintln!("  warning: could not ask the daemon to stop: {err:#}");
+        }
+        if !wait_until_stopped(Duration::from_secs(10)).await {
+            return fail_activation(
+                &failure,
+                "the unmanaged daemon did not stop; refusing to install the service underneath it"
+                    .to_string(),
+                false,
+            )
+            .await;
+        }
+    }
+
+    eprintln!("  installing/restarting the service ...");
+    let outcome = match raemote::service::install() {
+        Ok(()) => wait_for_activation(&installed_version, ACTIVATE_TIMEOUT, &stamp).await,
+        Err(err) => {
+            eprintln!("  service install failed: {err:#}");
+            ActivationOutcome::Down
+        }
+    };
+
+    match outcome {
+        ActivationOutcome::Ready(version) => {
+            write_update_status(
+                &status_path,
+                &serde_json::json!({
+                    "ok": true,
+                    "version": version,
+                    "previous_version": previous_version,
+                    "started_at_unix": started_at,
+                    "activated_at_unix": unix_now(),
+                    "waited_secs": wait.waited.as_secs(),
+                    "active_connections": wait.active,
+                    "forced": wait.forced,
+                    "rolled_back": false,
+                    "message": format!("daemon {version} is running"),
+                }),
+            );
+            eprintln!("  daemon {version} is running");
+            Ok(())
+        }
+        ActivationOutcome::WrongVersion(version) => {
+            let message = format!(
+                "the service restarted, but the daemon reports {version} instead of {installed_version}; \
+                 another raemoted may already be running"
+            );
+            fail_activation(&failure, message, true).await
+        }
+        ActivationOutcome::Superseded => {
+            eprintln!("  a newer install replaced the binaries; not restarting this one");
+            write_superseded_status(
+                &status_path,
+                &installed_version,
+                previous_version.as_deref(),
+                started_at,
+                &wait,
+            );
+            Ok(())
+        }
+        ActivationOutcome::Down => {
+            let message = format!(
+                "the daemon did not come up within {}s",
+                ACTIVATE_TIMEOUT.as_secs()
+            );
+            fail_activation(&failure, message, true).await
+        }
+    }
+}
+
+/// Poll the daemon until no live session is connected, or the grace expires.
+async fn wait_for_idle(grace: Duration, stamp: &Option<String>) -> IdleWait {
+    let start = Instant::now();
+    let deadline = start + grace;
+    let mut last_active = usize::MAX;
+
+    loop {
+        if binary_replaced(stamp) {
+            return IdleWait {
+                active: 0,
+                forced: false,
+                waited: start.elapsed(),
+                superseded: true,
+            };
+        }
+        if !daemon_running() {
+            return IdleWait {
+                active: 0,
+                forced: false,
+                waited: start.elapsed(),
+                superseded: false,
+            };
+        }
+
+        let active = match tokio::time::timeout(
+            Duration::from_secs(2),
+            ipc_request(Request::Status),
+        )
+        .await
+        {
+            Ok(Ok(Response::Status(status))) => status.active_connections,
+            // A hung IPC server cannot be protecting a live session; treating
+            // it as idle lets the update repair the daemon.
+            _ => 0,
+        };
+
+        if active == 0 {
+            return IdleWait {
+                active,
+                forced: false,
+                waited: start.elapsed(),
+                superseded: false,
+            };
+        }
+        if active != last_active && !grace.is_zero() {
+            eprintln!(
+                "  waiting for {active} live session(s) to end (up to {})",
+                humanize_duration(grace.as_secs())
+            );
+            last_active = active;
+        }
+        if Instant::now() >= deadline {
+            return IdleWait {
+                active,
+                forced: true,
+                waited: start.elapsed(),
+                superseded: false,
+            };
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Wait until the restarted daemon reports `expected`, or the timeout expires.
+async fn wait_for_activation(
+    expected: &str,
+    timeout: Duration,
+    stamp: &Option<String>,
+) -> ActivationOutcome {
+    let deadline = Instant::now() + timeout;
+    let mut last_seen = None;
+
+    loop {
+        if binary_replaced(stamp) {
+            return ActivationOutcome::Superseded;
+        }
+        if daemon_running()
+            && let Some(version) = running_daemon_version()
+        {
+            if version == expected {
+                return ActivationOutcome::Ready(version);
+            }
+            last_seen = Some(version);
+        }
+        if Instant::now() >= deadline {
+            return match last_seen {
+                Some(version) if daemon_running() => ActivationOutcome::WrongVersion(version),
+                _ => ActivationOutcome::Down,
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Wait until the daemon's IPC socket stops answering.
+async fn wait_until_stopped(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !daemon_running() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Record the outcome of an activation attempt (best effort; the log is the
+/// authoritative trace).
+fn write_update_status(path: &Path, value: &serde_json::Value) {
+    let tmp = path.with_extension("tmp");
+    if let Ok(text) = serde_json::to_string_pretty(value)
+        && std::fs::write(&tmp, text).is_ok()
+    {
+        raemote::identity::restrict(&tmp, 0o600);
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn write_superseded_status(
+    path: &Path,
+    installed_version: &str,
+    previous_version: Option<&str>,
+    started_at: u64,
+    wait: &IdleWait,
+) {
+    write_update_status(
+        path,
+        &serde_json::json!({
+            "ok": false,
+            "superseded": true,
+            "version": installed_version,
+            "previous_version": previous_version,
+            "started_at_unix": started_at,
+            "activated_at_unix": null,
+            "waited_secs": wait.waited.as_secs(),
+            "active_connections": wait.active,
+            "forced": wait.forced,
+            "rolled_back": false,
+            "message": "a newer install replaced the binaries; its worker will activate them",
+        }),
+    );
+}
+
+/// Report a failed activation, restore the previous binaries when possible,
+/// and return a non-zero result for the installer.
+async fn fail_activation(
+    failure: &ActivationFailure<'_>,
+    message: String,
+    restart_service: bool,
+) -> Result<()> {
+    eprintln!("  error: {message}");
+    if binary_replaced(failure.binary_stamp) {
+        eprintln!("  a newer install replaced the binaries; not rolling back this one");
+        write_superseded_status(
+            failure.status_path,
+            failure.installed_version,
+            failure.previous_version,
+            failure.started_at,
+            failure.wait,
+        );
+        return Ok(());
+    }
+    let mut rolled_back = false;
+
+    if let Some(dir) = failure.backup_dir
+        && dir.join("raemote").is_file()
+        && dir.join("raemoted").is_file()
+    {
+        eprintln!("  restoring the previous binaries ...");
+        match restore_binaries(dir, restart_service).await {
+            Ok(()) => {
+                rolled_back = true;
+                eprintln!("  previous binaries restored; the daemon is running again");
+            }
+            Err(err) => eprintln!("  rollback failed: {err:#}"),
+        }
+    }
+
+    let final_message = if rolled_back {
+        format!("{message}; rolled back to the previous version")
+    } else {
+        message
+    };
+    write_update_status(
+        failure.status_path,
+        &serde_json::json!({
+            "ok": false,
+            "version": failure.installed_version,
+            "previous_version": failure.previous_version,
+            "started_at_unix": failure.started_at,
+            "activated_at_unix": null,
+            "waited_secs": failure.wait.waited.as_secs(),
+            "active_connections": failure.wait.active,
+            "forced": failure.wait.forced,
+            "rolled_back": rolled_back,
+            "message": final_message,
+        }),
+    );
+    anyhow::bail!("{final_message}")
+}
+
+/// Copy the previous binaries back over the installed ones.
+async fn restore_binaries(backup_dir: &Path, restart_service: bool) -> Result<()> {
+    let exe = std::env::current_exe().context("failed to find the current executable")?;
+    let bin_dir = exe
+        .parent()
+        .context("failed to find the installer directory")?;
+
+    copy_binaries(backup_dir, bin_dir)?;
+
+    if restart_service {
+        raemote::service::install()?;
+        if !wait_for_daemon(Duration::from_secs(60)).await {
+            anyhow::bail!("the previous version was restored but the daemon did not start");
+        }
+    }
+    Ok(())
+}
+
+/// Atomically replace both installed binaries from a backup directory.
+fn copy_binaries(backup_dir: &Path, bin_dir: &Path) -> Result<()> {
+    // Stage both copies before replacing either, so a failure cannot leave a
+    // mismatched CLI/daemon pair.
+    for bin in ["raemote", "raemoted"] {
+        let src = backup_dir.join(bin);
+        if !src.is_file() {
+            anyhow::bail!("backup is missing {}", src.display());
+        }
+        let tmp = bin_dir.join(format!(".{bin}.rollback"));
+        std::fs::copy(&src, &tmp)
+            .with_context(|| format!("failed to copy {} to {}", src.display(), tmp.display()))?;
+        raemote::identity::restrict(&tmp, 0o755);
+    }
+    for bin in ["raemote", "raemoted"] {
+        let tmp = bin_dir.join(format!(".{bin}.rollback"));
+        std::fs::rename(&tmp, bin_dir.join(bin))
+            .with_context(|| format!("failed to replace {}", bin_dir.join(bin).display()))?;
+    }
+    Ok(())
+}
+
+/// Wait for any daemon (regardless of version) to answer.
+async fn wait_for_daemon(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if daemon_running() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -1278,6 +2177,19 @@ async fn cmd_stop() -> Result<()> {
 }
 
 async fn cmd_restart() -> Result<()> {
+    // When the service manager owns the daemon, restart it through the service
+    // manager. A graceful IPC stop followed by a bare `raemoted` would leave
+    // the unit stopped and produce an unmanaged process (and, on macOS,
+    // launchd would later start a second one).
+    if raemote::service::is_installed() {
+        if daemon_running() && !raemote::service::is_active() {
+            // A manually started daemon is holding the single-instance lock.
+            let _ = cmd_stop().await;
+            let _ = wait_until_stopped(Duration::from_secs(10)).await;
+        }
+        return raemote::service::restart();
+    }
+
     let _ = cmd_stop().await;
     // Wait a bit for the socket to be cleaned up
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1773,5 +2685,171 @@ mod tests {
             }
             _ => panic!("expected `servers rename`"),
         }
+    }
+
+    #[test]
+    fn service_restart_parses() {
+        let cli = Cli::parse_from(["raemote", "service", "restart"]);
+        assert!(matches!(
+            cli.command,
+            Commands::Service {
+                command: ServiceCommands::Restart
+            }
+        ));
+    }
+
+    #[test]
+    fn update_parses_check_and_source() {
+        let cli = Cli::parse_from([
+            "raemote",
+            "update",
+            "--check",
+            "--json",
+            "--source",
+            "github",
+        ]);
+        match cli.command {
+            Commands::Update {
+                check,
+                json,
+                source,
+                tag,
+                restart_now,
+                no_confirm,
+            } => {
+                assert!(check);
+                assert!(json);
+                assert_eq!(source, "github");
+                assert_eq!(tag, None);
+                assert!(!restart_now);
+                assert!(!no_confirm);
+            }
+            _ => panic!("expected `update`"),
+        }
+    }
+
+    #[test]
+    fn update_accepts_no_confirm() {
+        let cli = Cli::parse_from(["raemote", "update", "--no-confirm"]);
+        match cli.command {
+            Commands::Update {
+                no_confirm, check, ..
+            } => {
+                assert!(no_confirm);
+                assert!(!check);
+            }
+            _ => panic!("expected `update`"),
+        }
+    }
+
+    #[test]
+    fn default_bin_dir_comparison_is_exact() {
+        let home = tempfile::tempdir().unwrap();
+        let default = home.path().join(".local").join("bin");
+        let custom = home.path().join("custom");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+
+        assert!(is_default_bin_dir_with_home(&default, Some(home.path())));
+        assert!(!is_default_bin_dir_with_home(&custom, Some(home.path())));
+        assert!(!is_default_bin_dir_with_home(&default, None));
+    }
+
+    #[test]
+    fn write_probe_detects_a_writable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(dir_is_writable(dir.path()));
+        assert!(!dir_is_writable(&dir.path().join("does-not-exist")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(!dir_is_writable(dir.path()));
+            }
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn service_activate_parses_grace_and_backup() {
+        let cli = Cli::parse_from([
+            "raemote",
+            "service",
+            "activate",
+            "--grace-secs",
+            "5",
+            "--backup-dir",
+            "/tmp/raemote-backup",
+        ]);
+        match cli.command {
+            Commands::Service {
+                command:
+                    ServiceCommands::Activate {
+                        grace_secs,
+                        backup_dir,
+                        daemonize,
+                    },
+            } => {
+                assert_eq!(grace_secs, 5);
+                assert_eq!(backup_dir, Some(PathBuf::from("/tmp/raemote-backup")));
+                assert!(!daemonize);
+            }
+            _ => panic!("expected `service activate`"),
+        }
+    }
+
+    #[test]
+    fn activating_an_upgrade_defaults_to_a_bounded_idle_wait() {
+        let cli = Cli::parse_from(["raemote", "service", "activate"]);
+        match cli.command {
+            Commands::Service {
+                command: ServiceCommands::Activate { grace_secs, .. },
+            } => assert_eq!(grace_secs, 900),
+            _ => panic!("expected `service activate`"),
+        }
+    }
+
+    #[test]
+    fn copy_binaries_replaces_both_and_marks_them_executable() {
+        let backup = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(backup.path().join("raemote"), b"old-cli").unwrap();
+        std::fs::write(backup.path().join("raemoted"), b"old-daemon").unwrap();
+        std::fs::write(bin.path().join("raemote"), b"new-cli").unwrap();
+        std::fs::write(bin.path().join("raemoted"), b"new-daemon").unwrap();
+
+        copy_binaries(backup.path(), bin.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read(bin.path().join("raemote")).unwrap(),
+            b"old-cli"
+        );
+        assert_eq!(
+            std::fs::read(bin.path().join("raemoted")).unwrap(),
+            b"old-daemon"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(bin.path().join("raemote"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn update_status_roundtrips_as_private_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-status.json");
+        write_update_status(&path, &serde_json::json!({"ok": true, "version": "1.2.3"}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["version"], "1.2.3");
     }
 }

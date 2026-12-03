@@ -43,9 +43,42 @@ curl -fsSL https://gitee.com/pppkin/raemote_cli/raw/main/install.sh | sh
 It installs `raemote` and `raemoted` into `~/.local/bin` and starts a background service.
 Prefer to read it first? Download `install.sh`, then `sh install.sh`. Flags
 include `--no-service`, `--bin-dir <dir>` and `--proxy <url>`.
-Re-running it upgrades in place: the daemon restarts (live connections drop
-briefly) with the same identity and paired devices, and the installer exits
-non-zero — with recovery hints — if the service fails to come up.
+Re-running it upgrades in place. The new binaries are written first; the
+running daemon keeps serving until no device is connected, then restarts onto
+them. An upgrade started from a `raemote ssh` session therefore does not cut
+that session in half: the installer returns immediately, and the daemon switches
+versions when you log out (or after `RAEMOTE_ACTIVATE_GRACE_SECS`, default
+900 s). `--restart-now` restarts immediately instead. The previous binaries
+are kept in `~/.raemote/previous-bin` and restored automatically if the new
+daemon fails to start. Identity and paired devices are preserved.
+
+While an update is waiting to activate, `raemote status` shows the running and
+installed versions. `raemote service restart` applies it immediately; check
+`~/.raemote/update.log` if a deferred upgrade does not complete.
+
+## Update
+
+```sh
+raemote update           # check and install the latest release
+raemote update --check   # print the current and latest versions
+raemote update --check --json
+```
+
+`raemote update` fetches the official installer, runs it against the directory
+containing the running `raemote`, and otherwise behaves exactly like the
+one-liner (checksum verification, deferred restart, rollback on failure). It
+is a no-op when the installed version is already latest; pass `--tag` to pin a
+specific release or `--restart-now` to drop live sessions immediately.
+
+If the running binary is **not** in the installer's default `~/.local/bin`,
+`raemote update` first checks that the directory is writable, then asks before
+updating it. `--no-confirm` skips the question for scripting; a non-interactive
+shell without that flag refuses rather than guessing.
+
+The CLI checks for a new release automatically at most once a day. The notice
+goes to stderr, so `--json` output stays clean. Set
+`RAEMOTE_NO_UPDATE_CHECK=1` to disable it (the installer sets this for its own
+internal calls).
 
 ## Pair
 

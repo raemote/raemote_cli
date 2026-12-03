@@ -170,6 +170,50 @@ raemote service status
 On Linux, the installer runs `loginctl enable-linger` so the user service
 survives logout; if that failed, run it manually.
 
+## An update is installed but the daemon is still the old version
+
+This is the deferred upgrade path, not a failure:
+
+```sh
+raemote status
+```
+
+If it shows two versions, the new binaries are on disk and the old daemon is
+still serving because a device is connected (often the `raemote ssh` session
+that started the install). The detached worker restarts it when every device
+disconnects, or after `RAEMOTE_ACTIVATE_GRACE_SECS` (default 900 s). Apply it
+now — this drops live sessions — with:
+
+```sh
+raemote service restart
+```
+
+The worker keeps the previous binaries in `~/.raemote/previous-bin` and restores
+them automatically if the new daemon fails to start. Details are in
+`~/.raemote/update-status.json` and `~/.raemote/update.log`.
+
+Re-running the installer while an update is pending is safe: the newer binaries
+replace the older ones and the waiting worker steps aside, so the newest install
+activates when the sessions end.
+
+## "raemote X is available"
+
+That is the once-a-day release check. Apply it with:
+
+```sh
+raemote update
+raemote update --check      # only report current/latest
+```
+
+If you prefer the original one-liner, `raemote update` is only a wrapper around
+the official `install.sh`; both paths behave the same. Set
+`RAEMOTE_NO_UPDATE_CHECK=1` to turn the automatic hint off.
+
+When the binary is installed outside `~/.local/bin`, `raemote update` checks
+that the directory is writable and asks for confirmation before updating it.
+Use `raemote update --no-confirm` for a one-shot non-interactive update (or to
+skip the question); an unwritable directory is still refused.
+
 ## An app shows an error page
 
 - **"Couldn't reach the app"** — the app stopped or moved. Start it on the

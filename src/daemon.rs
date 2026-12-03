@@ -90,6 +90,7 @@ impl IpcHandler for DaemonState {
                     (config::server_name(&cfg), cfg.sshd.enabled, cfg.sshd.port)
                 };
                 Response::Status(StatusResponse {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
                     name: server_name,
                     node_id: self.endpoints.id().to_string(),
                     uptime_secs: self.started_at.elapsed().as_secs(),

@@ -100,6 +100,11 @@ pub enum Response {
 /// Daemon status, returned for [`Request::Status`].
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StatusResponse {
+    /// Version of the daemon that answered. Empty when an older daemon (one
+    /// that predates this field) replies; `raemote status` fills it from
+    /// `daemon.json` in that case.
+    #[serde(default)]
+    pub version: String,
     /// The server's display name (configured, else the hostname).
     pub name: String,
     /// The server's iroh node id (hex).

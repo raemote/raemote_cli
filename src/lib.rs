@@ -63,4 +63,5 @@ pub mod qr;
 pub mod service;
 pub mod ssh;
 pub mod ssh_client;
+pub mod update;
 pub mod watchdog;

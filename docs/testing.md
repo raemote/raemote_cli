@@ -11,6 +11,8 @@ Server (from `raemote_cli/`):
 ```sh
 cargo test                    # unit tests + doctests
 cargo clippy --all-targets    # lints
+sh scripts/test-install-upgrade.sh   # installer upgrade/detach cases
+sh scripts/test-update-command.sh    # update command + daily hint
 ```
 
 iOS (from `raemote_ios/Raemote Connector/`):
@@ -45,8 +47,10 @@ Legend: **ID** · Steps → *Expected*.
 | A2 | `raemote status` after install. | Reports the node id, paired/connected counts, discovery count. |
 | A3 | `raemote doctor`. | All checks pass (exit 0), or warns with a clear next step. |
 | A4 | `raemote service status`; log out and back in. | The service is installed and the daemon is running again after login. |
-| A5 | Re-run the installer over an existing install. | It stops/replaces cleanly; the node id and paired devices are unchanged. |
+| A5 | Re-run the installer over an existing install. | It writes the new binaries first; the node id and paired devices are unchanged; the daemon restarts onto the new version. |
 | A6 | `install.sh --uninstall`; then `--uninstall --purge`. | Binaries and service removed; `--purge` also removes `~/.raemote`. |
+| A7 | Over `raemote ssh`, run `install.sh` (no `--restart-now`). | The SSH session stays alive, the installer exits 0 with `"activation":"deferred"`, `raemote status` shows the old daemon + new binary, and the daemon switches versions after the SSH session ends (or after `RAEMOTE_ACTIVATE_GRACE_SECS`). |
+| A8 | During a deferred update, run `raemote service restart`. | The new daemon starts immediately; the SSH session drops; `raemote status` shows the installed version. |
 
 ### B. Pairing and trust
 

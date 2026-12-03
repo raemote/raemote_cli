@@ -69,19 +69,62 @@ pub fn install() -> Result<()> {
     }
 
     let output = std::process::Command::new("systemctl")
-        .args(["--user", "enable", "--now", UNIT_NAME])
+        .args(["--user", "enable", UNIT_NAME])
         .output()
         .context("failed to run systemctl enable")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!(
-            "systemctl --user enable --now {UNIT_NAME} failed: {stderr}\n\
+            "systemctl --user enable {UNIT_NAME} failed: {stderr}\n\
+             a user manager is required — check 'loginctl enable-linger $USER', \
+             then run 'raemote service install' again"
+        );
+    }
+
+    // restart (rather than 'enable --now') so re-running the installer after
+    // replacing the binaries actually starts the new raemoted. It also starts
+    // an inactive unit.
+    let output = std::process::Command::new("systemctl")
+        .args(["--user", "restart", UNIT_NAME])
+        .output()
+        .context("failed to run systemctl restart")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "systemctl --user restart {UNIT_NAME} failed: {stderr}\n\
              a user manager is required — check 'loginctl enable-linger $USER', \
              then run 'raemote service install' again"
         );
     }
 
     println!("service installed: {}", path.display());
+    Ok(())
+}
+
+/// Whether systemd considers the user unit active.
+pub fn is_active() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", UNIT_NAME])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Restart the installed user unit.
+pub fn restart() -> Result<()> {
+    let path = unit_path()?;
+    if !path.exists() {
+        anyhow::bail!("service is not installed; run 'raemote service install' first");
+    }
+    let output = std::process::Command::new("systemctl")
+        .args(["--user", "restart", UNIT_NAME])
+        .output()
+        .context("failed to run systemctl restart")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("systemctl --user restart {UNIT_NAME} failed: {stderr}");
+    }
+    println!("service restarted");
     Ok(())
 }
 

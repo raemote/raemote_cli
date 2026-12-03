@@ -80,6 +80,11 @@ root. Asset names omit the version so `releases/latest/download/<asset>` works.
    automatically. Test both entry points when it matters:
    `https://gitee.com/pppkin/raemote_cli/raw/main/install.sh`.)
 
+   Then re-run it once (an upgrade) and, if you have a paired device, over a
+   `raemote ssh` session: the installer should report `"activation":"deferred"`,
+   keep that session alive, and switch the daemon to the new version after you
+   log out (or immediately with `raemote service restart`).
+
 ## Manual fallback
 
 No CI is required. On each platform:
@@ -106,6 +111,8 @@ Override with `--source gitee|github`, `--tag <tag>`, or `--base-url <url>`.
 ## Pre-release checklist
 
 - [ ] `cargo test` and `cargo clippy --all-targets` are green.
+- [ ] `sh scripts/test-install-upgrade.sh` is green.
+- [ ] `sh scripts/test-update-command.sh` is green.
 - [ ] iOS builds clean and its tests pass.
 - [ ] Version bumped and tagged.
 - [ ] Release has all four tarballs + `checksums.txt`.

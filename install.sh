@@ -7,9 +7,20 @@
 # SHA-256, installs `raemote` + `raemoted` into ~/.local/bin, installs and
 # starts the background service, and prints the pairing URI.
 #
+# Re-running upgrades in place. The new binaries are written first and the
+# running daemon is then restarted onto them. When the upgrade is started from
+# an SSH session that raemoted itself carries, the restart is handed to a
+# detached worker and deferred until live sessions end: the installer (and the
+# SSH session) is never cut in half, and the daemon always comes back.
+#
 # Uninstall:
 #   curl -fsSL .../install.sh | sh -s -- --uninstall [--purge]
 set -eu
+
+# The installer drives the CLI internally. Do not let those calls run the
+# daily release check (or print an update prompt in the middle of an install).
+RAEMOTE_NO_UPDATE_CHECK=1
+export RAEMOTE_NO_UPDATE_CHECK
 
 # ---------------------------------------------------------------------------
 # Defaults (all overridable via env or flags)
@@ -29,6 +40,15 @@ PURGE=0
 DRY_RUN=0
 JSON=0
 QUIET=0
+RESTART_NOW=0
+
+# How long the detached update worker waits for live sessions to end before
+# restarting the daemon anyway. 0 means "restart now".
+ACTIVATE_GRACE="${RAEMOTE_ACTIVATE_GRACE_SECS:-900}"
+
+BACKUP_DIR="$HOME/.raemote/previous-bin"
+UPDATE_LOG="$HOME/.raemote/update.log"
+LEGACY_UPDATER="$HOME/.raemote/update.sh"
 
 BASE_URL=""
 ASSET=""
@@ -65,6 +85,8 @@ Options:
   --bin-dir DIR                Install directory (default: ~/.local/bin)
   --no-service                 Install binaries only; don't set up the service
   --proxy URL                  Set [network] proxy in the config
+  --restart-now                Restart the daemon now instead of waiting for
+                               live sessions to end (drops them)
   --uninstall                  Stop the service and remove the binaries
   --purge                      With --uninstall, also delete ~/.raemote
   --dry-run                    Resolve and print what would happen
@@ -74,6 +96,7 @@ Options:
 
 Env: RAEMOTE_SOURCE RAEMOTE_TAG RAEMOTE_BASE_URL RAEMOTE_BIN_DIR
      RAEMOTE_NO_SERVICE RAEMOTE_GITEE_REPO RAEMOTE_GITHUB_REPO
+     RAEMOTE_ACTIVATE_GRACE_SECS (default 900)
 EOF
 }
 
@@ -88,6 +111,7 @@ while [ $# -gt 0 ]; do
         --bin-dir)    BIN_DIR="${2:?--bin-dir needs a value}"; shift 2 ;;
         --no-service) DO_SERVICE=0; shift ;;
         --proxy)      PROXY="${2:?--proxy needs a value}"; shift 2 ;;
+        --restart-now) RESTART_NOW=1; shift ;;
         --uninstall)  UNINSTALL=1; shift ;;
         --purge)      PURGE=1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
@@ -100,6 +124,10 @@ done
 
 case "$BIN_DIR" in
     "~"*) BIN_DIR="$HOME${BIN_DIR#\~}" ;;
+esac
+
+case "$ACTIVATE_GRACE" in
+    ''|*[!0-9]*) die "RAEMOTE_ACTIVATE_GRACE_SECS must be a whole number of seconds" ;;
 esac
 
 # ---------------------------------------------------------------------------
@@ -144,6 +172,132 @@ sha256_of() {
     if have sha256sum; then sha256sum "$1" | cut -d' ' -f1
     elif have shasum; then shasum -a 256 "$1" | cut -d' ' -f1
     else die "need 'sha256sum' or 'shasum' to verify"; fi
+}
+
+# Extract a string/number from the CLI's compact JSON without requiring jq.
+json_string() { # json key
+    printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n1
+}
+json_number() { # json key
+    printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" | head -n1
+}
+
+daemon_status_json() {
+    "$BIN_DIR/raemote" status --json 2>/dev/null || true
+}
+
+# Keep the binaries that are currently installed so the activation worker can
+# restore them if the new daemon fails to start.
+prepare_backup() {
+    if [ -f "$BIN_DIR/raemote" ] && [ -f "$BIN_DIR/raemoted" ]; then
+        mkdir -p "$HOME/.raemote"
+        chmod 700 "$HOME/.raemote" 2>/dev/null || true
+        mkdir -p "$BACKUP_DIR"
+        chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+        cp "$BIN_DIR/raemote" "$BACKUP_DIR/raemote" || return 1
+        cp "$BIN_DIR/raemoted" "$BACKUP_DIR/raemoted" || return 1
+        "$BIN_DIR/raemote" --version >"$BACKUP_DIR/version" 2>/dev/null || true
+        return 0
+    fi
+    rm -rf "$BACKUP_DIR"
+}
+
+# Releases before `service activate` existed cannot defer their own restart.
+# Keep a small shell fallback so `--tag <old-release>` still installs safely.
+write_legacy_updater() {
+    mkdir -p "$HOME/.raemote"
+    cat > "$LEGACY_UPDATER" <<'EOS'
+#!/bin/sh
+# Fallback activator for releases that predate `raemote service activate`.
+set -eu
+: "${BIN_DIR:?}" "${GRACE:?}"
+
+# Linux: move into a new session so the restart survives an SSH disconnect.
+# macOS has no setsid(1); nohup (from the caller) is the best effort there.
+if [ "${RAEMOTE_DETACHED:-0}" != 1 ] && command -v setsid >/dev/null 2>&1; then
+    RAEMOTE_DETACHED=1 exec setsid sh "$0" "$@"
+fi
+
+deadline=$(( $(date +%s) + GRACE ))
+while :; do
+    if ! "$BIN_DIR/raemote" status --json >/dev/null 2>&1; then
+        break
+    fi
+    active=$("$BIN_DIR/raemote" status --json 2>/dev/null \
+        | sed -n 's/.*"active_connections"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+        | head -n1)
+    if [ "${active:-0}" -eq 0 ]; then
+        break
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        break
+    fi
+    sleep 1
+done
+
+"$BIN_DIR/raemote" service uninstall >/dev/null 2>&1 || true
+"$BIN_DIR/raemote" stop >/dev/null 2>&1 || true
+"$BIN_DIR/raemote" service install || exit 1
+
+i=0
+while [ "$i" -lt 120 ]; do
+    if "$BIN_DIR/raemote" status --json >/dev/null 2>&1; then
+        exit 0
+    fi
+    i=$((i + 1))
+    sleep 0.5
+done
+echo "raemote update: daemon did not come up" >&2
+exit 1
+EOS
+    chmod 700 "$LEGACY_UPDATER"
+}
+
+supports_activation() {
+    "$BIN_DIR/raemote" service activate --help >/dev/null 2>&1
+}
+
+# Restart onto the installed binaries. Detached mode is used when a live
+# session would otherwise be cut: the worker waits for it to end and restarts
+# afterwards, so the install always completes and the daemon always returns.
+run_activation() { # grace inline|detached
+    _grace="$1"
+    _mode="$2"
+    mkdir -p "$HOME/.raemote"
+    chmod 700 "$HOME/.raemote" 2>/dev/null || true
+
+    if supports_activation; then
+        if [ "$_mode" = detached ]; then
+            nohup "$BIN_DIR/raemote" service activate --daemonize \
+                --grace-secs "$_grace" --backup-dir "$BACKUP_DIR" \
+                >"$UPDATE_LOG" 2>&1 </dev/null &
+        else
+            "$BIN_DIR/raemote" service activate \
+                --grace-secs "$_grace" --backup-dir "$BACKUP_DIR"
+        fi
+    else
+        write_legacy_updater
+        if [ "$_mode" = detached ]; then
+            # macOS has no setsid(1), and an old release has no detaching
+            # worker. Hand the job to launchd, which outlives the SSH session.
+            if have launchctl; then
+                _label="com.raemote.update.$$"
+                if launchctl submit -l "$_label" \
+                    -o "$UPDATE_LOG" -e "$UPDATE_LOG" -- \
+                    /usr/bin/env HOME="$HOME" BIN_DIR="$BIN_DIR" \
+                    GRACE="$_grace" BACKUP_DIR="$BACKUP_DIR" \
+                    /bin/sh "$LEGACY_UPDATER" >/dev/null 2>&1; then
+                    return 0
+                fi
+                warn "launchctl submit failed; falling back to nohup"
+            fi
+            BIN_DIR="$BIN_DIR" GRACE="$_grace" BACKUP_DIR="$BACKUP_DIR" \
+                nohup sh "$LEGACY_UPDATER" >"$UPDATE_LOG" 2>&1 </dev/null &
+        else
+            BIN_DIR="$BIN_DIR" GRACE="$_grace" BACKUP_DIR="$BACKUP_DIR" \
+                sh "$LEGACY_UPDATER"
+        fi
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -269,15 +423,18 @@ done
 log "installing to $BIN_DIR ..."
 mkdir -p "$BIN_DIR"
 
-# Stop any existing install so the binaries can be replaced cleanly.
-if [ -x "$BIN_DIR/raemote" ]; then
-    "$BIN_DIR/raemote" service uninstall >/dev/null 2>&1 || true
-    "$BIN_DIR/raemote" stop >/dev/null 2>&1 || true
-fi
+# Keep the current binaries first. The running daemon is deliberately left
+# alone: replacing a binary on disk does not affect a process already running
+# from the old inode. The restart happens later, from the detached worker.
+prepare_backup || warn "could not back up the current binaries; the update will not be able to roll back"
 
+# Stage both before replacing either, so a failed copy/download cannot leave
+# one half of the pair updated.
 for bin in raemote raemoted; do
     cp "$tmp/$bin" "$BIN_DIR/.$bin.new"
     chmod 0755 "$BIN_DIR/.$bin.new"
+done
+for bin in raemote raemoted; do
     mv "$BIN_DIR/.$bin.new" "$BIN_DIR/$bin"
     # Clear Gatekeeper quarantine on freshly downloaded binaries.
     if have xattr; then xattr -d com.apple.quarantine "$BIN_DIR/$bin" 2>/dev/null || true; fi
@@ -339,7 +496,7 @@ case ":$PATH:" in
 
         # Only wait when a human is at a terminal; a piped install
         # (`curl ... | sh`) must never read from stdin.
-        if [ -t 0 ]; then
+        if [ -t 0 ] && [ "${RAEMOTE_NO_PROMPT:-0}" != 1 ]; then
             printf 'Press Enter once your shell is reloaded to continue... ' >&2
             read -r _ || true
         fi
@@ -363,57 +520,88 @@ fi
 # Service
 # ---------------------------------------------------------------------------
 service_installed=false
-if [ "$DO_SERVICE" = 1 ]; then
-    log "installing background service ..."
-    if "$BIN_DIR/raemote" service install; then
-        service_installed=true
-    else
-        die "service install failed — the binaries are in $BIN_DIR, but the daemon is not installed.
-$(service_hint)
-  Then retry: $BIN_DIR/raemote service install"
-    fi
-    # Linux: keep the user service alive after logout.
-    if have loginctl; then
-        loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || \
-            warn "could not enable-linger; the service will stop when you log out"
-    fi
-fi
-
-# ---------------------------------------------------------------------------
-# Verify + pairing URI
-# ---------------------------------------------------------------------------
+activation="complete"
 uri=""
 node_id=""
-if [ "$DO_SERVICE" = 1 ]; then
-    log "waiting for the daemon ..."
-    i=0
-    while [ "$i" -lt 60 ]; do
-        if "$BIN_DIR/raemote" status --json >/dev/null 2>&1; then break; fi
-        i=$((i + 1))
-        sleep 0.5
-    done
+status_json=$(daemon_status_json)
 
-    if "$BIN_DIR/raemote" status --json >/dev/null 2>&1; then
-        status_json=$("$BIN_DIR/raemote" status --json 2>/dev/null || true)
-        node_id=$(printf '%s' "$status_json" | sed -n 's/.*"node_id":"\([^"]*\)".*/\1/p')
-        qr_json=$("$BIN_DIR/raemote" qr --json 2>/dev/null || true)
-        uri=$(printf '%s' "$qr_json" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+if [ "$DO_SERVICE" = 1 ]; then
+    # Linux: enable linger before a deferred worker may have to finish after
+    # this SSH session ends. Otherwise the user manager can disappear first and
+    # `systemctl --user` would fail exactly when the restart is due.
+    if have loginctl; then
+        loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || \
+            warn "could not enable-linger; the service may stop when you log out"
+    fi
+
+    running_before=false
+    if [ -n "$status_json" ]; then
+        running_before=true
+        node_id=$(json_string "$status_json" node_id)
+    fi
+    active=$(json_number "$status_json" active_connections)
+    : "${active:=0}"
+
+    if [ "$RESTART_NOW" = 1 ]; then
+        grace=0
     else
-        # The service is installed but nothing is answering: leave the machine
-        # in a known state (installed but down) rather than exiting 0 and
-        # pretending the upgrade succeeded.
-        die "the daemon did not come up within 30s — the binaries in $BIN_DIR are installed, but raemoted is not answering.
+        grace="$ACTIVATE_GRACE"
+    fi
+
+    if [ "$running_before" = true ] && [ "$active" -gt 0 ]; then
+        # Do not run the restart in this shell: the daemon carries this SSH
+        # session, so stopping it would kill the installer mid-way. The
+        # detached worker survives that disconnect and finishes the update.
+        if [ "$grace" -gt 0 ]; then
+            activation="deferred"
+            log "raemote ${VERSION:-?} is installed; $active live connection(s) still use the daemon."
+            log "This session stays connected. The daemon switches to the new version"
+            log "when every device disconnects (or after ${grace}s)."
+            log "Exit this SSH session to apply now, or restart immediately (drops live sessions):"
+            log "  $BIN_DIR/raemote service restart"
+            log "Progress: $UPDATE_LOG"
+        else
+            activation="detached"
+            log "raemote ${VERSION:-?} is installed; restarting the daemon now."
+            log "This session will disconnect. The update continues in the background."
+            log "Progress: $UPDATE_LOG"
+        fi
+        run_activation "$grace" detached
+        service_installed=true
+    else
+        log "installing background service ..."
+        if run_activation "$grace" inline; then
+            service_installed=true
+        else
+            die "the daemon did not start on ${VERSION:-the new version} — the previous version is restored when possible.
 $(service_hint)
-  Then retry: $BIN_DIR/raemote start"
+  Details: $HOME/.raemote/update-status.json and $UPDATE_LOG
+  Then retry: $BIN_DIR/raemote service install"
+        fi
+
+        status_json=$(daemon_status_json)
+        if [ -n "$status_json" ]; then
+            node_id=$(json_string "$status_json" node_id)
+            qr_json=$("$BIN_DIR/raemote" qr --json 2>/dev/null || true)
+            uri=$(json_string "$qr_json" uri)
+        fi
+    fi
+else
+    if [ -n "$status_json" ]; then
+        activation="manual"
+        log "note: raemoted is still running the previous version."
+        log "Restart it to apply: $BIN_DIR/raemote restart"
+    else
+        activation="none"
     fi
 fi
 
 running=false
-if "$BIN_DIR/raemote" status --json >/dev/null 2>&1; then running=true; fi
+if [ -n "$(daemon_status_json)" ]; then running=true; fi
 
 if [ "$JSON" = 1 ]; then
-    printf '{"installed":true,"version":"%s","bin_dir":"%s","service":%s,"running":%s,"node_id":"%s","uri":"%s"}\n' \
-        "${VERSION:-unknown}" "$BIN_DIR" "$service_installed" "$running" "$node_id" "$uri"
+    printf '{"installed":true,"version":"%s","bin_dir":"%s","service":%s,"running":%s,"activation":"%s","node_id":"%s","uri":"%s"}\n' \
+        "${VERSION:-unknown}" "$BIN_DIR" "$service_installed" "$running" "$activation" "$node_id" "$uri"
 else
     log ""
     log "raemote ${VERSION:-?} installed into $BIN_DIR"
@@ -427,6 +615,10 @@ else
             log ""
             log "Or paste this link into the app's Manual Setup:"
             log "  $uri"
+        elif [ "$activation" = deferred ] || [ "$activation" = detached ]; then
+            log ""
+            log "Once the new daemon is running, pair a new device with:"
+            log "  $BIN_DIR/raemote qr"
         else
             log ""
             log "Next: show the pairing code with '$BIN_DIR/raemote qr'"
