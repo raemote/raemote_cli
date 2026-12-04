@@ -10,6 +10,7 @@
 //! `--proxy` skips the local listener and the external `ssh` client: it speaks
 //! SSH directly on stdin/stdout for use as an OpenSSH `ProxyCommand`.
 
+use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -77,6 +78,10 @@ pub async fn run(target: &str, proxy: bool) -> Result<()> {
         .await
         .context("could not bind the local SSH relay port")?;
     let port = listener.local_addr()?.port();
+    // Kept for the diagnostics below: the relay task owns the connection, but
+    // a clone lets the failure path say *why* the tunnel went away (ssh's
+    // exit status 255 only ever means "the transport died").
+    let probe = conn.clone();
     let conn = Mutex::new(conn);
 
     let relay = tokio::spawn(async move {
@@ -118,14 +123,71 @@ pub async fn run(target: &str, proxy: bool) -> Result<()> {
 
     relay.abort();
     if !status.success() {
+        // The transport died under the session, so whatever full-screen
+        // application was running inside it never got to disable the terminal
+        // modes it enabled (mouse reporting, alternate screen, …). ssh cannot
+        // know which modes those were, so put the terminal back into a sane
+        // state before the shell prompt comes back.
+        if std::io::stdout().is_terminal() {
+            let _ = restore_terminal(&mut std::io::stdout());
+        }
+        if let Some(err) = probe.close_reason() {
+            eprintln!("raemote: SSH tunnel closed: {err}");
+        } else if let Ok(err) = tokio::time::timeout(Duration::from_millis(50), probe.closed()).await
+        {
+            eprintln!("raemote: SSH tunnel closed: {err}");
+        }
         anyhow::bail!("ssh exited with {status}");
     }
     Ok(())
 }
 
+/// Escape sequences that undo the terminal modes a full-screen application
+/// turns on and, when it is killed by a dropped connection, never turns off.
+///
+/// The visible symptom is a shell prompt that swallows mouse motion as text
+/// (`35;51;35M`, `35;60;32M`, …): the application enabled SGR mouse tracking
+/// (DECSET 1003 + 1006) and its `DECRST` counterpart never made it out of the
+/// session. Focus reporting, bracketed paste, the alternate screen, the cursor
+/// keys/keypad modes and a hidden cursor leak the same way. Only emitted when
+/// the session ended abnormally — a normal exit means the remote side had its
+/// chance to clean up, and a blind `2004l` afterwards would disable the local
+/// shell's own bracketed paste.
+const TERMINAL_RESTORE: &str = concat!(
+    // Leave the alternate screen first (both the xterm and the old variant).
+    "\x1b[?1049l",
+    "\x1b[?47l",
+    // Mouse tracking: X10, button-event, any-event, UTF-8, SGR, urxvt.
+    "\x1b[?9l",
+    "\x1b[?1000l",
+    "\x1b[?1002l",
+    "\x1b[?1003l",
+    "\x1b[?1005l",
+    "\x1b[?1006l",
+    "\x1b[?1015l",
+    // Focus reporting and bracketed paste.
+    "\x1b[?1004l",
+    "\x1b[?2004l",
+    // Normal cursor keys, numeric keypad, default rendition, visible cursor.
+    "\x1b[?1l",
+    "\x1b>",
+    "\x1b[0m",
+    "\x1b[?25h",
+);
+
+fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
+    out.write_all(TERMINAL_RESTORE.as_bytes())?;
+    out.flush()
+}
+
 /// Pump the SSH protocol between the parent process's stdio and one iroh
 /// bidirectional stream. Nothing may be written to stdout here: stdout is the
 /// SSH transport that `scp`/`sftp`/`ssh` are parsing.
+///
+/// It must never call [`restore_terminal`]: in this mode stdout is not a
+/// terminal but the SSH byte stream a parent `ssh`/`scp` is parsing, so an
+/// escape sequence there is protocol corruption ("Bad packet length"), not a
+/// terminal reset.
 async fn proxy_stdio(conn: &iroh::endpoint::Connection) -> Result<()> {
     let (send, recv) = conn
         .open_bi()
@@ -182,6 +244,42 @@ where
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[test]
+    fn restore_sequence_undoes_what_a_killed_full_screen_app_leaves_on() {
+        let mut out = Vec::new();
+        restore_terminal(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for seq in [
+            "\x1b[?1049l", // alternate screen
+            "\x1b[?1000l", // X10 mouse tracking
+            "\x1b[?1002l", // button-event tracking
+            "\x1b[?1003l", // any-event tracking (mouse motion as text)
+            "\x1b[?1006l", // SGR encoding (the "35;51;35M" reports)
+            "\x1b[?1004l", // focus reporting
+            "\x1b[?2004l", // bracketed paste
+            "\x1b[?25h",   // cursor visible again
+        ] {
+            assert!(text.contains(seq), "restore sequence is missing {seq:?}");
+        }
+        assert!(text.ends_with("\x1b[?25h"));
+    }
+
+    #[test]
+    fn restore_sequence_never_enables_a_mode() {
+        let mut out = Vec::new();
+        restore_terminal(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for token in text.split('\x1b').skip(1) {
+            // The only "set" is showing the cursor again; everything else
+            // must be a reset, so a session that leaves the shell alone is not
+            // pushed into a mouse/paste mode it never asked for.
+            assert!(
+                token.ends_with('l') || token.ends_with('m') || token == ">" || token == "[?25h",
+                "unexpected terminal sequence {token:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn proxy_pump_moves_both_directions_and_propagates_eof() {

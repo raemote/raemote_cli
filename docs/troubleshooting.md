@@ -226,6 +226,31 @@ skip the question); an unwritable directory is still refused.
 Discovery and proxying are HTTP-only for now. An app that only speaks HTTPS is
 not reachable through Raemote yet; add it manually only if it also serves HTTP.
 
+## An SSH session dropped and the terminal prints mouse junk
+
+A session that ends without a clean shutdown — Wi-Fi change, laptop sleep, the
+remote daemon restarting — leaves the full-screen app inside it (tmux, an
+editor, an agent TUI) no chance to switch the terminal modes it enabled back
+off. Mouse motion then arrives at your local prompt as escape text such as
+`35;51;35M`, and a paste shows `00~`/`01~` markers. This is how SSH behaves
+everywhere; nothing is still running on either side.
+
+`raemote ssh` resets those modes when its `ssh` client exits non-zero, so the
+prompt should be usable again straight away; on that path it also prints
+`raemote: SSH tunnel closed: <reason>` (for example `connection timed out`),
+which is normally the only clue about why the session went away. If you are on an older release, or
+the session was cut some other way, recover the current terminal by hand:
+
+```sh
+printf '\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l'
+```
+
+`reset` (or Ghostty's *Reset Terminal*) does the same and also clears what the
+dead app left on screen. A session started through `raemote ssh --proxy` has
+`ssh`/`scp` owning the terminal rather than raemote, and those clients do not
+restore these modes, so after such a drop run the `printf` (or `reset`) once by
+hand.
+
 ## Getting help
 
 Gather `raemote doctor --json` and a few lines from `raemote logs`, then open an

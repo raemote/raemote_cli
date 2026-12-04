@@ -159,6 +159,11 @@ OpenSSH public half; add that line to the target account's
 `~/.ssh/authorized_keys` using an existing shell or console. The app then uses
 the key for SSH and keeps password login as a fallback.
 
+If the tunnel drops mid-session, the full-screen app inside it cannot switch off
+the terminal modes it enabled, which is why a dead SSH session often leaves a
+prompt that turns mouse movement into text. `raemote ssh` resets those modes
+when its `ssh` client exits abnormally, so the prompt keeps working.
+
 For file transfer, use the same tunnel as an OpenSSH `ProxyCommand`:
 
 ```sh
