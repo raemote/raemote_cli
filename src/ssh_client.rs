@@ -71,8 +71,12 @@ pub async fn run(target: &str, proxy: bool) -> Result<()> {
     }
 
     if proxy {
+        // Its stdout is the SSH byte stream, so it must stay free of any
+        // diagnostics; an outer `ssh`'s ConnectTimeout covers this phase.
         return proxy_stdio(&conn).await;
     }
+
+    report_path(&conn);
 
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -142,6 +146,51 @@ pub async fn run(target: &str, proxy: bool) -> Result<()> {
     Ok(())
 }
 
+/// The currently selected path as `(transport address, smoothed rtt)`.
+fn selected_path(
+    conn: &iroh::endpoint::Connection,
+) -> Option<(iroh::TransportAddr, Option<Duration>)> {
+    let paths = conn.paths();
+    let path = paths.iter().find(|path| path.is_selected())?;
+    Some((path.remote_addr().clone(), conn.rtt(path.id())))
+}
+
+/// Says which path the session starts on, so "it is slow" has a visible cause.
+///
+/// A fresh iroh connection always starts on the N0 relay and only upgrades to a
+/// direct path about a second later: the peer's relay URL arrives from
+/// DNS/pkarr immediately, the LAN address (mDNS) and the hole-punched path show
+/// up afterwards. A session on the relay costs a relay round trip per keystroke,
+/// and that relay can be a continent away; a session on a direct path costs
+/// microseconds. Deliberately just a report: waiting for the upgrade before
+/// exec'ing `ssh` only moved the wait into the terminal, where keystrokes typed
+/// during it are echoed by the local tty, delivered late to the remote shell and
+/// leave its screen model desynchronised.
+fn report_path(conn: &iroh::endpoint::Connection) {
+    match selected_path(conn) {
+        Some((addr, rtt)) => {
+            eprintln!("raemote: SSH over {}{}", path_label(&addr), format_rtt(rtt))
+        }
+        None => eprintln!("raemote: no network path is open yet — the session may start slowly"),
+    }
+}
+
+fn path_label(addr: &iroh::TransportAddr) -> String {
+    match addr {
+        iroh::TransportAddr::Relay(url) => format!("relay {url}"),
+        // `TransportAddr`'s own `Display` prefixes the transport ("ip:…").
+        iroh::TransportAddr::Ip(socket) => socket.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn format_rtt(rtt: Option<Duration>) -> String {
+    match rtt {
+        Some(rtt) => format!(" ({:.0} ms)", rtt.as_secs_f64() * 1000.0),
+        None => String::new(),
+    }
+}
+
 /// Escape sequences that undo the terminal modes a full-screen application
 /// turns on and, when it is killed by a dropped connection, never turns off.
 ///
@@ -153,10 +202,31 @@ pub async fn run(target: &str, proxy: bool) -> Result<()> {
 /// the session ended abnormally — a normal exit means the remote side had its
 /// chance to clean up, and a blind `2004l` afterwards would disable the local
 /// shell's own bracketed paste.
+///
+/// The nastier leak is the *layout* one, because it makes every shell that runs
+/// afterwards look broken instead of looking like a dead application: an
+/// application that dies while a **scroll region** (`DECSTBM`) is set, origin
+/// mode (`DECOM`, cursor addressing relative to that region) is on, insert mode
+/// (`IRM`) is on or autowrap is off draws its prompt at the wrong place, and the
+/// shell's own "erase the suggestion, repaint the line" then lands on the wrong
+/// cell — exactly a prompt whose leftover text will not go away and mixes into
+/// later output. A whole screen of stale text is the alternate-screen variant.
 const TERMINAL_RESTORE: &str = concat!(
     // Leave the alternate screen first (both the xterm and the old variant).
     "\x1b[?1049l",
     "\x1b[?47l",
+    "\x1b[?1047l",
+    // Undo the layout modes: full scroll region, absolute cursor addressing,
+    // replace (not insert) mode, wrapping on, 80 columns, no reverse video.
+    "\x1b[r",
+    "\x1b[?6l",
+    "\x1b[4l",
+    "\x1b[?7h",
+    "\x1b[?3l",
+    "\x1b[?5l",
+    // Default character set, and stop buffering output for synchronized update.
+    "\x1b(B",
+    "\x1b[?2026l",
     // Mouse tracking: X10, button-event, any-event, UTF-8, SGR, urxvt.
     "\x1b[?9l",
     "\x1b[?1000l",
@@ -258,6 +328,10 @@ mod tests {
             "\x1b[?1006l", // SGR encoding (the "35;51;35M" reports)
             "\x1b[?1004l", // focus reporting
             "\x1b[?2004l", // bracketed paste
+            "\x1b[r",      // full scroll region again (layout leak)
+            "\x1b[?6l",    // absolute cursor addressing, not origin-relative
+            "\x1b[4l",     // replace mode, not insert
+            "\x1b[?7h",    // autowrap on again
             "\x1b[?25h",   // cursor visible again
         ] {
             assert!(text.contains(seq), "restore sequence is missing {seq:?}");
@@ -271,14 +345,39 @@ mod tests {
         restore_terminal(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         for token in text.split('\x1b').skip(1) {
-            // The only "set" is showing the cursor again; everything else
-            // must be a reset, so a session that leaves the shell alone is not
+            // Everything must be a reset (DECRST/SGR/...), with three
+            // deliberate exceptions that put a *default* back rather than
+            // switching a feature on: autowrap, cursor visible, full scroll
+            // region. A session that leaves the shell alone must never be
             // pushed into a mouse/paste mode it never asked for.
+            let restores_a_default =
+                token == "[?7h" || token == "[?25h" || token == "[r" || token == "(B";
             assert!(
-                token.ends_with('l') || token.ends_with('m') || token == ">" || token == "[?25h",
+                restores_a_default
+                    || token.ends_with('l')
+                    || token.ends_with('m')
+                    || token == ">",
                 "unexpected terminal sequence {token:?}"
             );
         }
+    }
+
+    #[test]
+    fn path_label_names_a_relay_and_shows_a_lan_address_as_is() {
+        let relay: iroh::RelayUrl = "https://aps1-1.relay.n0.iroh.link./".parse().unwrap();
+        assert_eq!(
+            path_label(&iroh::TransportAddr::Relay(relay)),
+            "relay https://aps1-1.relay.n0.iroh.link./"
+        );
+        let lan = iroh::TransportAddr::Ip("192.168.3.219:34875".parse().unwrap());
+        assert_eq!(path_label(&lan), "192.168.3.219:34875");
+    }
+
+    #[test]
+    fn rtt_is_reported_in_milliseconds() {
+        assert_eq!(format_rtt(Some(Duration::from_millis(11))), " (11 ms)");
+        assert_eq!(format_rtt(Some(Duration::from_millis(2160))), " (2160 ms)");
+        assert_eq!(format_rtt(None), "");
     }
 
     #[tokio::test]

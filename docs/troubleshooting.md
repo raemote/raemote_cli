@@ -160,6 +160,40 @@ raemote restart
 
 `doctor` will then check the proxy instead of probing the relay directly.
 
+## SSH feels laggy on a local network
+
+A fresh tunnel always starts on a relay: the peer's relay URL arrives from DNS
+immediately, while its LAN address (mDNS) and the hole-punched path show up
+about a second later. `raemote ssh` prints the path it is actually using:
+
+```text
+raemote: SSH over 192.168.3.219:34875 (11 ms)
+raemote: SSH over relay https://aps1-1.relay.n0.iroh.link./ (1200 ms)
+```
+
+The first line is a direct path — 10–20 ms on a LAN, and interactive SSH feels
+instant. The second means the session started on a relay, where **every
+keystroke pays a relay round trip**; a relay on another continent costs 1–2 s
+per round trip, which is exactly "typing takes several seconds to echo". The
+path normally upgrades to a direct one within a second or two; the line reports
+the start, not the whole session.
+
+If a session that started fast turns slow later, the tunnel has lost its direct
+path:
+
+- `ping` the server's LAN address for a few seconds. Low average with low
+  jitter (a wired gigabit LAN is < 1 ms) is what a direct path should give; a
+  Wi-Fi address that averages tens of milliseconds with peaks in the hundreds
+  will feel bad whichever path is selected.
+- A machine with both Wi-Fi and Ethernet advertises both; iroh picks the better
+  one, but the two can swap as paths prove or fail.
+- Confirm the two machines can reach each other without Raemote at all — see
+  "Check the app directly, without raemote" above; on macOS, mDNS also needs
+  Local Network permission for whichever process runs `raemoted`.
+- If a relay fallback is unavoidable (different networks, restrictive NAT),
+  point both machines at a nearby relay with `network.relay_url` (the same
+  value on both, then `raemote restart`).
+
 ## The service doesn't start at login
 
 ```sh

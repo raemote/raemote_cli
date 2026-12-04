@@ -164,6 +164,18 @@ the terminal modes it enabled, which is why a dead SSH session often leaves a
 prompt that turns mouse movement into text. `raemote ssh` resets those modes
 when its `ssh` client exits abnormally, so the prompt keeps working.
 
+A fresh tunnel always starts on a relay and only upgrades to a direct path about
+a second later, so `raemote ssh` says which path the session starts on:
+
+```text
+raemote: SSH over 192.168.3.219:34875 (11 ms)
+raemote: SSH over relay https://aps1-1.relay.n0.iroh.link./ (1200 ms)
+```
+
+A relay line means every keystroke pays a relay round trip, and that relay may
+be on another continent; the path usually upgrades on its own within a second or
+two. `docs/troubleshooting.md` covers what to check when it does not.
+
 For file transfer, use the same tunnel as an OpenSSH `ProxyCommand`:
 
 ```sh
