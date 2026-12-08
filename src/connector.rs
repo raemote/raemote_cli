@@ -523,6 +523,12 @@ pub(crate) async fn build_endpoint() -> Result<Endpoint> {
             None
         }
     };
+    builder = builder.min_relay_protocol_version(
+        cfg.as_ref()
+            .map(|c| c.network.min_relay_protocol_version)
+            .unwrap_or_default()
+            .into(),
+    );
     let explicit = cfg.as_ref().and_then(|c| c.network.proxy.clone());
     if let Some(url) = crate::proxy::resolve(explicit.as_deref())? {
         builder = builder.proxy_url(url);

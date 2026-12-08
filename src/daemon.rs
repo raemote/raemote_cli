@@ -89,7 +89,7 @@ impl IpcHandler for DaemonState {
                     let cfg = self.config.read().expect("config poisoned");
                     (config::server_name(&cfg), cfg.sshd.enabled, cfg.sshd.port)
                 };
-                Response::Status(StatusResponse {
+                Response::Status(Box::new(StatusResponse {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     name: server_name,
                     node_id: self.endpoints.id().to_string(),
@@ -132,7 +132,7 @@ impl IpcHandler for DaemonState {
                         }),
                     sshd_enabled,
                     sshd_port,
-                })
+                }))
             }
             Request::GetToken => match self.auth.current_token_info() {
                 Some(info) => {
@@ -215,6 +215,11 @@ impl IpcHandler for DaemonState {
                         let cfg = self.config.read().expect("config poisoned");
                         if cfg.network.relay_url != new_cfg.network.relay_url {
                             restart_required.push("network.relay_url".into());
+                        }
+                        if cfg.network.min_relay_protocol_version
+                            != new_cfg.network.min_relay_protocol_version
+                        {
+                            restart_required.push("network.min_relay_protocol_version".into());
                         }
                         if cfg.network.proxy != new_cfg.network.proxy {
                             restart_required.push("network.proxy".into());
@@ -344,7 +349,9 @@ struct RunningNode {
 /// same node id, so paired devices keep working across a rebuild.
 async fn bind_endpoint(cfg: &Config, secret_key: &iroh::SecretKey) -> Result<Endpoint> {
     let advertised_ports = crate::mdns::AdvertisedPorts::new();
-    let mut builder = Endpoint::builder(presets::N0).address_lookup(advertised_ports.lookup());
+    let mut builder = Endpoint::builder(presets::N0)
+        .min_relay_protocol_version(cfg.network.min_relay_protocol_version.into())
+        .address_lookup(advertised_ports.lookup());
     // A configured private relay replaces N0's default relay map; the preset
     // otherwise pins endpoint relay discovery to the default N0 set.
     if let Some(relay) = &cfg.network.relay_url {

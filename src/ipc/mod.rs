@@ -84,7 +84,7 @@ pub enum Response {
     /// Error message.
     Error(String),
     /// Daemon status.
-    Status(StatusResponse),
+    Status(Box<StatusResponse>),
     /// Token info.
     Token(TokenResponse),
     /// Authorized devices with resolved display names.

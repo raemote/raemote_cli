@@ -44,7 +44,8 @@ async fn main() -> Result<()> {
     let secret_key = load_or_create_client_key(key_path.as_deref())?;
     // Honor an outbound proxy for iroh relay/discovery traffic, exactly like
     // `raemoted` does (ALL_PROXY / HTTP(S)_PROXY env, no config file here).
-    let mut builder = Endpoint::builder(presets::N0);
+    let mut builder =
+        Endpoint::builder(presets::N0).min_relay_protocol_version(iroh::RelayProtocolVersion::V3);
     if let Some(proxy) = raemote::proxy::resolve(None)? {
         eprintln!("using outbound proxy {}", raemote::proxy::redacted(&proxy));
         builder = builder.proxy_url(proxy);

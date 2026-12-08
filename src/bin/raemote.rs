@@ -1229,7 +1229,7 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
                     s.version = running_daemon_version().unwrap_or_default();
                 }
                 checks.push(Check::ok("daemon", "running"));
-                status = Some(s);
+                status = Some(*s);
             }
             other => checks.push(Check::fail("daemon", format!("unexpected response: {other:?}"))),
         }
@@ -2235,6 +2235,9 @@ fn cmd_config_get(key: &str) -> Result<()> {
         "sshd.port" => Some(cfg.sshd.port.to_string()),
         "network.proxy" => Some(cfg.network.proxy.clone().unwrap_or_default()),
         "network.relay_url" => Some(cfg.network.relay_url.clone().unwrap_or_default()),
+        "network.min_relay_protocol_version" => {
+            Some(cfg.network.min_relay_protocol_version.to_string())
+        }
         "discovery.loopback_only" => Some(cfg.discovery.loopback_only.to_string()),
         "discovery.include_unattributed" => Some(cfg.discovery.include_unattributed.to_string()),
         "watchdog.enabled" => Some(cfg.watchdog.enabled.to_string()),
@@ -2319,6 +2322,10 @@ async fn cmd_config_set(key: &str, value: &str) -> Result<()> {
         }
         "network.relay_url" => {
             cfg.network.relay_url = (!value.is_empty()).then(|| value.to_string());
+        }
+        "network.min_relay_protocol_version" => {
+            cfg.network.min_relay_protocol_version =
+                value.parse().map_err(anyhow::Error::msg)?;
         }
         "watchdog.enabled" => {
             cfg.watchdog.enabled = value.parse().context("invalid value")?;

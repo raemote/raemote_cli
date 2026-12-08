@@ -192,7 +192,11 @@ path:
   Local Network permission for whichever process runs `raemoted`.
 - If a relay fallback is unavoidable (different networks, restrictive NAT),
   point both machines at a nearby relay with `network.relay_url` (the same
-  value on both, then `raemote restart`).
+  value on both, then `raemote restart`). The relay must be iroh-relay 1.6.0
+  or newer with `relay_urls` configured, because Raemote requires relay
+  protocol v3. If your private relay has not been upgraded yet, set
+  `network.min_relay_protocol_version = "v2"` as a temporary, weaker
+  compatibility fallback (the default is `v3`).
 
 ## The service doesn't start at login
 

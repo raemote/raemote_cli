@@ -55,11 +55,65 @@ pub struct IdentityConfig {
     pub key_path: Option<PathBuf>,
 }
 
+/// Minimum iroh relay protocol version the endpoint will negotiate.
+///
+/// Protocol v3 binds the relay handshake signature to the relay URL, closing
+/// the replay/downgrade path in v1 and v2. It requires an iroh-relay 1.6.0 or
+/// newer with its public `relay_urls` configured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayProtocolVersionSetting {
+    /// Legacy relay protocol v1.
+    V1,
+    /// Relay protocol v2.
+    V2,
+    /// URL-bound relay protocol v3 (default).
+    #[default]
+    V3,
+}
+
+impl std::fmt::Display for RelayProtocolVersionSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+            Self::V3 => "v3",
+        })
+    }
+}
+
+impl std::str::FromStr for RelayProtocolVersionSetting {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "v1" | "1" => Ok(Self::V1),
+            "v2" | "2" => Ok(Self::V2),
+            "v3" | "3" => Ok(Self::V3),
+            _ => Err(format!("expected v1, v2, or v3, got {value:?}")),
+        }
+    }
+}
+
+impl From<RelayProtocolVersionSetting> for iroh::RelayProtocolVersion {
+    fn from(value: RelayProtocolVersionSetting) -> Self {
+        match value {
+            RelayProtocolVersionSetting::V1 => Self::V1,
+            RelayProtocolVersionSetting::V2 => Self::V2,
+            RelayProtocolVersionSetting::V3 => Self::V3,
+        }
+    }
+}
+
 /// Network settings for the iroh endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NetworkConfig {
     /// Custom relay URL (advanced; requires a restart to change).
     pub relay_url: Option<String>,
+    /// Minimum relay protocol version. Defaults to v3; set `v2` only when a
+    /// private relay has not been upgraded to iroh-relay 1.6.0 yet.
+    #[serde(default)]
+    pub min_relay_protocol_version: RelayProtocolVersionSetting,
     /// Outbound proxy for iroh relay/discovery traffic (HTTP CONNECT). Falls
     /// back to `ALL_PROXY`/`HTTP_PROXY`/`HTTPS_PROXY` env vars when unset.
     pub proxy: Option<String>,
@@ -430,6 +484,10 @@ fn env_override(config: &mut Config) -> Result<()> {
         config.bind.allow_ports = parsed;
     }
     override_from_env(
+        &mut config.network.min_relay_protocol_version,
+        "RAEMOTE_NETWORK_MIN_RELAY_PROTOCOL_VERSION",
+    );
+    override_from_env(
         &mut config.serve.max_concurrent_streams,
         "RAEMOTE_MAX_CONCURRENT_STREAMS",
     );
@@ -584,6 +642,9 @@ pub fn default_toml() -> &'static str {
 [network]
 # relay_url = ""
 # proxy = "http://127.0.0.1:10808"   # outbound HTTP CONNECT proxy; falls back to ALL_PROXY/HTTP(S)_PROXY
+# Require iroh relay protocol v3 (binds the handshake to the relay URL).
+# Set "v2" only for a private relay older than iroh-relay 1.6.0.
+# min_relay_protocol_version = "v3"
 
 [bind]
 token_ttl_secs = 300
@@ -714,7 +775,46 @@ mod tests {
     #[test]
     fn default_config_valid() {
         let config = Config::default();
+        assert_eq!(
+            config.network.min_relay_protocol_version,
+            RelayProtocolVersionSetting::V3
+        );
         validate(&config).unwrap();
+    }
+
+    #[test]
+    fn relay_protocol_version_parses_and_serializes() {
+        let config: Config =
+            toml::from_str("[network]\nmin_relay_protocol_version = \"v2\"\n").unwrap();
+        assert_eq!(
+            config.network.min_relay_protocol_version,
+            RelayProtocolVersionSetting::V2
+        );
+        assert_eq!(
+            config.network.min_relay_protocol_version.to_string(),
+            "v2"
+        );
+        assert_eq!("3".parse(), Ok(RelayProtocolVersionSetting::V3));
+        assert!("v4".parse::<RelayProtocolVersionSetting>().is_err());
+    }
+
+    #[test]
+    fn relay_protocol_version_env_override() {
+        let _guard = env_guard();
+        // SAFETY: guarded by ENV_LOCK, no concurrent env access
+        unsafe {
+            std::env::set_var("RAEMOTE_NETWORK_MIN_RELAY_PROTOCOL_VERSION", "v2");
+        }
+        let mut config = Config::default();
+        env_override(&mut config).unwrap();
+        assert_eq!(
+            config.network.min_relay_protocol_version,
+            RelayProtocolVersionSetting::V2
+        );
+        // SAFETY: guarded by ENV_LOCK, no concurrent env access
+        unsafe {
+            std::env::remove_var("RAEMOTE_NETWORK_MIN_RELAY_PROTOCOL_VERSION");
+        }
     }
 
     #[test]

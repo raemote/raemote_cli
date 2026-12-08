@@ -253,6 +253,13 @@ raemote stop | start | restart
   `RAEMOTE_BIND_TOKEN`, then `raemote pair`. That link is a secret — anyone
   holding it can pair. Use `raemote pair --ttl <secs>` to mint a long-lived
   link without editing config.
+- **Relay security**: the server requires **iroh relay protocol v3** by default,
+  which binds the relay handshake to its URL and blocks cross-relay replay. A
+  custom `network.relay_url` must run iroh-relay 1.6.0 or newer with
+  `relay_urls` configured. Only as a temporary compatibility measure for an
+  older private relay, lower it with
+  `raemote config set network.min_relay_protocol_version v2` and restart.
+  (`v2` keeps the old replay/downgrade exposure; the default remains `v3`.)
 - **Uninstall**: re-run the installer with `--uninstall` (add `--purge` to also
   delete `~/.raemote`, including this server's identity).
 
