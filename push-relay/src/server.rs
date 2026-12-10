@@ -1118,6 +1118,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn entitlement_refresh_reflects_plan_and_suspension() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("apns.jsonl");
+        let (state, server_id, token) = test_state(&sink).await;
+        let db = state.db.clone();
+        let app = router(state);
+        let path = format!("/v1/servers/{server_id}/entitlement");
+        let response = app
+            .clone()
+            .oneshot(signed_request("POST", &path, &[], &token, 40))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let snapshot = json_body(response).await;
+        assert_eq!(snapshot["plan"], "free");
+        assert_eq!(snapshot["limits"]["push_per_day"], 20);
+
+        let valid_until = now_unix() + 3600;
+        sqlx::query(
+            "UPDATE accounts SET plan = 'premium', status = 'active', valid_until = ? WHERE id = ?",
+        )
+        .bind(valid_until as i64)
+        .bind("11111111-1111-4111-8111-111111111111")
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let response = app
+            .clone()
+            .oneshot(signed_request("POST", &path, &[], &token, 41))
+            .await
+            .unwrap();
+        let snapshot = json_body(response).await;
+        assert_eq!(snapshot["plan"], "premium");
+        assert_eq!(snapshot["limits"]["push_per_day"], 1000);
+        assert_eq!(snapshot["valid_until"], valid_until);
+
+        sqlx::query("UPDATE accounts SET suspended = 1 WHERE id = ?")
+            .bind("11111111-1111-4111-8111-111111111111")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(signed_request("POST", &path, &[], &token, 42))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(json_body(response).await["error"], "account_suspended");
+    }
+
+    #[tokio::test]
+    async fn exhausted_quota_returns_429_and_does_not_call_apns() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("apns.jsonl");
+        let (state, _server_id, token) = test_state(&sink).await;
+        let db = state.db.clone();
+        let app = router(state);
+        let register = serde_json::json!({
+            "apns_token": "aabbcc",
+            "environment": "development",
+            "topic": "top.raemote.connector"
+        });
+        let body = serde_json::to_vec(&register).unwrap();
+        let response = app
+            .clone()
+            .oneshot(signed_request("POST", "/v1/devices", &body, &token, 50))
+            .await
+            .unwrap();
+        let device_id = json_body(response).await["device_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        sqlx::query("INSERT INTO usage (account_id, day, count) VALUES (?, ?, 20)")
+            .bind("11111111-1111-4111-8111-111111111111")
+            .bind(utc_day(now_unix()))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let push = serde_json::json!({
+            "v": 1,
+            "id": "7c0b83b2-9a1d-4b2e-8f3a-2f6d1f4b5c6e",
+            "device_id": device_id,
+            "key_id": "a1b2c3d4e5f60708",
+            "nonce": "EBESExQVFhcYGRob",
+            "ct": "75QDLOR2mZDuEBh9_BGGlrs3cKOA3Z_gOvRtWOKpBwqYaIqSrgBKUeXx5b0Sd0xE3MfFdUHEqF3eWPMbVDKdiE6PTSLv1VCrgzXSJGC3ULNYgM8srDYvb_ViOphVIeTut8u6CHohUEZqu9HYuq9VqQSaHxAhYLDQIuxTR7fNTC687FQoFxsWbuAxysA1yVy_LlJbtwK57i5Z3Q",
+            "exp": now_unix() + 600,
+            "collapse": null,
+            "priority": "normal"
+        });
+        let body = serde_json::to_vec(&push).unwrap();
+        let response = app
+            .clone()
+            .oneshot(signed_request("POST", "/v1/push", &body, &token, 51))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(json_body(response).await["error"], "quota_exceeded");
+        assert!(!sink.exists());
+    }
+
+    #[tokio::test]
     async fn invalid_apns_token_deletes_the_binding() {
         let dir = tempfile::tempdir().unwrap();
         let sink = dir.path().join("apns.jsonl");

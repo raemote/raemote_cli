@@ -1203,4 +1203,33 @@ mod tests {
         config.discovery.interval_secs = 0;
         assert!(validate(&config).is_err());
     }
+
+    #[test]
+    fn push_validation_accepts_https_and_rejects_plain_lan_http() {
+        let mut config = Config::default();
+        config.push.enabled = true;
+        config.push.relay_url = "https://push.example.com".into();
+        config.push.server_token = "0123456789abcdef".into();
+        config.push.server_id = "22222222-2222-4222-8222-222222222222".into();
+        validate(&config).unwrap();
+
+        config.push.relay_url = "http://192.168.1.2:8787".into();
+        assert!(validate(&config).is_err());
+
+        config.push.relay_url = "http://127.0.0.1:8787".into();
+        config.push.allow_insecure_loopback = true;
+        config.push.server_token = "dev-token".into();
+        validate(&config).unwrap();
+    }
+
+    #[test]
+    fn push_secret_is_redacted_for_display_only() {
+        let mut config = Config::default();
+        config.push.server_token = "super-secret-token".into();
+        let shown = redacted(&config);
+        assert_eq!(shown.push.server_token, "<redacted>");
+        assert_eq!(config.push.server_token, "super-secret-token");
+        assert_eq!(secret_state(""), "unset");
+        assert_eq!(secret_state("set"), "set");
+    }
 }
