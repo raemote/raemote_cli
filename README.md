@@ -212,9 +212,17 @@ AES-256-GCM key before sending anything. The relay sees routing metadata and
 ciphertext, never the notification content; APNs carries the same ciphertext to
 the phone, and the iOS Notification Service Extension decrypts it locally.
 
-1. Start the relay locally (no Apple account needed for the mock path):
+The relay and entitlement service are separate deployables and live in
+[`raemote_infra`](https://github.com/raemote/raemote_infra). That repository is
+also the self-hosting entry point; it is not required to build or run
+`raemote_cli`.
+
+1. Clone the infrastructure repository and start the relay locally (no Apple
+   account needed for the mock path):
 
    ```sh
+   git clone https://github.com/raemote/raemote_infra.git
+   cd raemote_infra
    cargo run -p raemote-push-relay -- \
      --listen 127.0.0.1:8787 \
      --database ./dev.sqlite \
@@ -252,7 +260,7 @@ the phone, and the iOS Notification Service Extension decrypts it locally.
 daily push limit, and the last entitlement-refresh error. The relay remains the
 source of truth and enforces quota on every request; the local cache is only for
 diagnostics. The relay operator/development guide is in
-[`push-relay/README.md`](push-relay/README.md).
+[`raemote_infra/crates/raemote-push-relay/README.md`](https://github.com/raemote/raemote_infra/tree/main/crates/raemote-push-relay).
 
 In the self-serve iOS flow, the phone does not need to reach the relay directly
 to enroll the server. It asks the paired daemon for a node-possession proof
