@@ -13,26 +13,30 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use iroh::EndpointId;
 use iroh::endpoint::{Connection, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use iroh::EndpointId;
 use leaky_bucket::RateLimiter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-use crate::auth::{default_device_name, scope_from_ports, scope_json, sanitize_device_name, AuthState, Scope};
-use crate::catalog::CatalogApp;
+use crate::auth::{
+    AuthState, Scope, default_device_name, sanitize_device_name, scope_from_ports, scope_json,
+};
 use crate::catalog::Catalog;
+use crate::catalog::CatalogApp;
 use crate::config::Config;
 use crate::discovery::model::Origin;
 use crate::iroh_stream::IrohStream;
+use crate::push::envelope::NotifyTarget;
+use crate::push::{NotifyRequest, PushService, RegisterRequest};
 
 /// ALPN for serving the HTTP API to authorized clients only.
 pub const SERVE_ALPN: &[u8] = b"raemote/0";
@@ -58,7 +62,12 @@ struct NodeLimiter {
 }
 
 impl NodeLimiter {
-    fn new(max_concurrent: usize, rate_refill: usize, rate_interval: Duration, rate_max: usize) -> Self {
+    fn new(
+        max_concurrent: usize,
+        rate_refill: usize,
+        rate_interval: Duration,
+        rate_max: usize,
+    ) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             rate: Arc::new(
@@ -159,6 +168,7 @@ pub struct AppState {
     /// This server's own node id, needed to build pairing/invitation URIs.
     node_id: EndpointId,
     discovery: Option<DiscoveryHandle>,
+    push: Option<Arc<PushService>>,
 }
 
 impl AppState {
@@ -185,7 +195,15 @@ impl AppState {
             catalog,
             node_id,
             discovery,
+            push: None,
         }
+    }
+
+    /// Attach the push subsystem. The daemon does this after it has loaded the
+    /// persistent server identity.
+    pub fn with_push(mut self, push: Arc<PushService>) -> Self {
+        self.push = Some(push);
+        self
     }
 }
 
@@ -227,7 +245,10 @@ impl ServeHandler {
         // reload; a stale cache is dropped wholesale.
         let current_gen = self.config_generation.load(Ordering::Relaxed);
         if self.limiters.sync_generation(current_gen) {
-            tracing::debug!(generation = current_gen, "cleared limiter cache on config reload");
+            tracing::debug!(
+                generation = current_gen,
+                "cleared limiter cache on config reload"
+            );
         }
 
         let cfg = self.state.config.read().expect("config poisoned");
@@ -391,6 +412,95 @@ async fn handle(
         "credential-filtered headers"
     );
 
+    if path == "/_hub/push" {
+        let Some(push) = state.push.clone() else {
+            return Ok(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "push_unavailable",
+                "this daemon was started without the push subsystem",
+                None,
+            ));
+        };
+        return Ok(match method {
+            Method::GET => match push.view(node) {
+                Ok(view) => json_response(
+                    StatusCode::OK,
+                    serde_json::to_value(view).unwrap_or_default(),
+                ),
+                Err(err) => push_error_response(&err),
+            },
+            Method::PUT | Method::POST => {
+                match read_json_body::<RegisterRequest>(req, 16 * 1024).await {
+                    Ok(registration) => match push.register(node, registration).await {
+                        Ok(view) => json_response(
+                            StatusCode::OK,
+                            serde_json::to_value(view).unwrap_or_default(),
+                        ),
+                        Err(err) => push_error_response(&err),
+                    },
+                    Err(response) => response,
+                }
+            }
+            Method::DELETE => match push.unregister(node).await {
+                Ok(outcome) => json_response(
+                    StatusCode::OK,
+                    serde_json::to_value(outcome).unwrap_or_default(),
+                ),
+                Err(err) => push_error_response(&err),
+            },
+            _ => error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "use GET, PUT, or DELETE",
+                None,
+            ),
+        });
+    }
+
+    if path == "/_hub/push/test" {
+        if method != Method::POST {
+            return Ok(error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "use POST",
+                None,
+            ));
+        }
+        let Some(push) = state.push.clone() else {
+            return Ok(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "push_unavailable",
+                "this daemon was started without the push subsystem",
+                None,
+            ));
+        };
+        return Ok(
+            match push
+                .notify(
+                    &auth,
+                    NotifyRequest {
+                        node,
+                        title: "Raemote".into(),
+                        content: "Notifications are working.".into(),
+                        target: Some(NotifyTarget::Server),
+                        ttl_secs: None,
+                        collapse: None,
+                        private: false,
+                        dry_run: false,
+                        message_id: None,
+                    },
+                )
+                .await
+            {
+                Ok(outcome) => json_response(
+                    StatusCode::OK,
+                    serde_json::to_value(outcome).unwrap_or_default(),
+                ),
+                Err(err) => push_error_response(&err),
+            },
+        );
+    }
+
     if path == "/_hub/catalog" {
         let resp = catalog(&state, &auth, node);
         tracing::info!(status = %resp.status(), "responding with catalog");
@@ -467,7 +577,9 @@ async fn handle(
                     StatusCode::NOT_FOUND,
                     "unknown_app",
                     &format!("unknown app \"{name}\""),
-                    Some("it may have stopped — refresh the app list, or run `raemote discover` on the server"),
+                    Some(
+                        "it may have stopped — refresh the app list, or run `raemote discover` on the server",
+                    ),
                 ));
             }
         }
@@ -629,12 +741,14 @@ async fn rename_self(
     // The declared Content-Length is checked inside `collect_limited_body`.
     let body = match collect_limited_body(req).await {
         Ok(body) => body,
-        Err(LimitError::TooLarge) => return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "body_too_large",
-            "request body too large",
-            None,
-        ),
+        Err(LimitError::TooLarge) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                "request body too large",
+                None,
+            );
+        }
         Err(LimitError::Io) => {
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -660,11 +774,17 @@ async fn rename_self(
         Ok(()) => {
             let name =
                 sanitize_device_name(&parsed.name).unwrap_or_else(|| default_device_name(node));
-            json_response(StatusCode::OK, serde_json::json!({ "ok": true, "name": name }))
+            json_response(
+                StatusCode::OK,
+                serde_json::json!({ "ok": true, "name": name }),
+            )
         }
-        Err(err) => {
-            error_response(StatusCode::BAD_REQUEST, "bad_request", &err.to_string(), None)
-        }
+        Err(err) => error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            &err.to_string(),
+            None,
+        ),
     }
 }
 
@@ -751,7 +871,12 @@ async fn create_invite(
         }
     };
 
-    match auth.mint_invitation(Duration::from_secs(ttl_secs), node, max_pending, scope.clone()) {
+    match auth.mint_invitation(
+        Duration::from_secs(ttl_secs),
+        node,
+        max_pending,
+        scope.clone(),
+    ) {
         Ok(info) => {
             tracing::info!(node = %node.fmt_short(), "invitation requested");
             json_response(
@@ -808,7 +933,11 @@ async fn proxy_upgrade(
     // Register the client-side upgrade before consuming the request.
     let client_upgrade = hyper::upgrade::on(&mut req);
 
-    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
     let target = format!("/{sub_path}{query}");
 
     // Rebuild the request head for the origin, keeping the upgrade headers.
@@ -841,30 +970,29 @@ async fn proxy_upgrade(
     // Bound the handshake: connect + head read use the same deadline as the
     // buffered proxy path, so an origin that accepts and stalls cannot wedge a
     // per-node stream slot indefinitely.
-    let handshake = tokio::time::timeout(
-        PROXY_TIMEOUT,
-        async {
-            let mut upstream =
-                tokio::net::TcpStream::connect((origin.host.as_str(), origin.port)).await?;
-            upstream.write_all(head.as_bytes()).await?;
+    let handshake = tokio::time::timeout(PROXY_TIMEOUT, async {
+        let mut upstream =
+            tokio::net::TcpStream::connect((origin.host.as_str(), origin.port)).await?;
+        upstream.write_all(head.as_bytes()).await?;
 
-            // Read the origin's response head (through CRLFCRLF).
-            let mut buf = Vec::with_capacity(1024);
-            let mut tmp = [0u8; 1024];
-            while buf.windows(4).all(|window| window != b"\r\n\r\n") {
-                let n = upstream.read(&mut tmp).await?;
-                if n == 0 {
-                    return Err(io::Error::other("the app closed the connection"));
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if buf.len() > 64 * 1024 {
-                    return Err(io::Error::other("the app sent an oversized upgrade response"));
-                }
+        // Read the origin's response head (through CRLFCRLF).
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        while buf.windows(4).all(|window| window != b"\r\n\r\n") {
+            let n = upstream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(io::Error::other("the app closed the connection"));
             }
-            let pos = buf.windows(4).position(|window| window == b"\r\n\r\n");
-            Ok::<_, io::Error>((upstream, buf, pos.expect("checked above") + 4))
-        },
-    )
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > 64 * 1024 {
+                return Err(io::Error::other(
+                    "the app sent an oversized upgrade response",
+                ));
+            }
+        }
+        let pos = buf.windows(4).position(|window| window == b"\r\n\r\n");
+        Ok::<_, io::Error>((upstream, buf, pos.expect("checked above") + 4))
+    })
     .await;
 
     let (mut upstream, buf, head_end) = match handshake {
@@ -1064,7 +1192,10 @@ async fn proxy(
                 headers.append(name, value.clone());
             }
             parts.headers = headers;
-            Ok(Response::from_parts(parts, body.map_err(io::Error::other).boxed()))
+            Ok(Response::from_parts(
+                parts,
+                body.map_err(io::Error::other).boxed(),
+            ))
         }
         Ok(Err(err)) => {
             tracing::warn!(authority = %origin.authority(), ?err, "upstream request failed");
@@ -1190,6 +1321,75 @@ fn rewrite_location(value: &str, origin: &Origin) -> String {
     out
 }
 
+/// Read a small JSON request body with a hard limit.
+async fn read_json_body<T: serde::de::DeserializeOwned>(
+    req: Request<Incoming>,
+    limit: usize,
+) -> Result<T, Response<ResBody>> {
+    let is_json = req
+        .headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+        });
+    if !is_json {
+        return Err(error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Content-Type must be application/json",
+            None,
+        ));
+    }
+    let collected = Limited::new(req.into_body(), limit)
+        .collect()
+        .await
+        .map_err(|_| {
+            error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "request body is too large",
+                None,
+            )
+        })?;
+    serde_json::from_slice(&collected.to_bytes()).map_err(|err| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            &format!("invalid JSON body: {err}"),
+            None,
+        )
+    })
+}
+
+/// Map a push-subsystem error to a stable HTTP status/code.
+fn push_error_response(err: &anyhow::Error) -> Response<ResBody> {
+    let text = err.to_string();
+    let (status, code) = if text.contains("push_not_registered") {
+        (StatusCode::CONFLICT, "push_not_registered")
+    } else if text.contains("push is disabled") {
+        (StatusCode::SERVICE_UNAVAILABLE, "push_disabled")
+    } else if text.contains("unknown app") || text.contains("not shared") {
+        (StatusCode::BAD_REQUEST, "invalid_target")
+    } else if text.contains("SSH forwarding is disabled") {
+        (StatusCode::BAD_REQUEST, "ssh_disabled")
+    } else if text.contains("too large") || text.contains("too long") {
+        (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+    } else if text.contains("quota_exceeded") {
+        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+    } else if text.contains("device_gone") {
+        (StatusCode::GONE, "device_gone")
+    } else if text.contains("relay") || text.contains("push relay") {
+        (StatusCode::BAD_GATEWAY, "relay_error")
+    } else {
+        (StatusCode::BAD_REQUEST, "push_error")
+    };
+    error_response(status, code, &text, None)
+}
+
 fn json_response(status: StatusCode, value: serde_json::Value) -> Response<ResBody> {
     let body = serde_json::to_vec(&value).unwrap_or_default();
     Response::builder()
@@ -1242,10 +1442,7 @@ mod tests {
         // Tokens and API keys ride in the query; the names still make a log
         // useful, the values must not be there.
         assert_eq!(redact_query("/socket?ApiKey=abc123"), "/socket?ApiKey=…");
-        assert_eq!(
-            redact_query("/x?a=1&b=2"),
-            "/x?a=…&b=…"
-        );
+        assert_eq!(redact_query("/x?a=1&b=2"), "/x?a=…&b=…");
         // Also works on a whole URI, which is what the proxy logs.
         assert_eq!(
             redact_query("http://127.0.0.1:8096/socket?ApiKey=abc&x=1"),
@@ -1372,7 +1569,10 @@ mod tests {
             "http://127.0.0.1:8096"
         );
         // Non-loopback origins are left alone.
-        assert_eq!(rewrite_origin("https://example.com", &origin), "https://example.com");
+        assert_eq!(
+            rewrite_origin("https://example.com", &origin),
+            "https://example.com"
+        );
         assert_eq!(
             rewrite_referer("http://127.0.0.1:5523/web/index.html", &origin),
             "http://127.0.0.1:8096/web/index.html"

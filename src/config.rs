@@ -43,6 +43,9 @@ pub struct Config {
     /// Endpoint self-healing.
     #[serde(default)]
     pub watchdog: WatchdogConfig,
+    /// Push notifications (raemote notify → relay → APNs).
+    #[serde(default)]
+    pub push: PushConfig,
     /// Manually configured apps.
     #[serde(default)]
     pub apps: Vec<AppConfig>,
@@ -350,6 +353,50 @@ impl Default for WatchdogConfig {
     }
 }
 
+/// Push notification settings.
+///
+/// `server_token` is a server-scoped credential issued by the entitlement
+/// service (or an operator during local development). It must never be logged
+/// or included in `raemote config show` output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushConfig {
+    /// Whether outbound notifications are enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Base URL of the Raemote push relay.
+    #[serde(default)]
+    pub relay_url: String,
+    /// Server-scoped bearer token. Secret.
+    #[serde(default)]
+    pub server_token: String,
+    /// Entitlement-service server id that owns `server_token`.
+    #[serde(default)]
+    pub server_id: String,
+    /// Per-request relay timeout, in seconds.
+    #[serde(default = "default_push_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+    /// Development only: allow plain HTTP to an exact loopback host.
+    #[serde(default)]
+    pub allow_insecure_loopback: bool,
+}
+
+impl Default for PushConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relay_url: String::new(),
+            server_token: String::new(),
+            server_id: String::new(),
+            request_timeout_secs: default_push_request_timeout_secs(),
+            allow_insecure_loopback: false,
+        }
+    }
+}
+
+fn default_push_request_timeout_secs() -> u64 {
+    10
+}
+
 fn default_warn_threshold() -> u64 {
     3
 }
@@ -401,11 +448,9 @@ pub fn ensure_config_dir() -> Result<PathBuf> {
 
 /// Serialize `config` to `path` atomically (temp file + rename, mode `0600`).
 pub fn save(config: &Config, path: &Path) -> Result<()> {
-    let content = toml::to_string_pretty(config)
-        .context("failed to serialize config")?;
+    let content = toml::to_string_pretty(config).context("failed to serialize config")?;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &content)
-        .with_context(|| format!("failed to write {}", tmp.display()))?;
+    std::fs::write(&tmp, &content).with_context(|| format!("failed to write {}", tmp.display()))?;
     crate::identity::restrict(&tmp, 0o600);
     std::fs::rename(&tmp, path)
         .with_context(|| format!("failed to rename {} -> {}", tmp.display(), path.display()))?;
@@ -420,8 +465,8 @@ pub fn load(path: &Path) -> Result<Config> {
     }
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let mut config: Config = toml::from_str(&content)
-        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let mut config: Config =
+        toml::from_str(&content).with_context(|| format!("failed to parse {}", path.display()))?;
     env_override(&mut config)?;
     Ok(config)
 }
@@ -453,7 +498,10 @@ fn env_override(config: &mut Config) -> Result<()> {
     {
         config.bind.token = Some(token);
     }
-    override_from_env(&mut config.bind.max_failed_attempts, "RAEMOTE_BIND_MAX_ATTEMPTS");
+    override_from_env(
+        &mut config.bind.max_failed_attempts,
+        "RAEMOTE_BIND_MAX_ATTEMPTS",
+    );
     override_from_env(
         &mut config.bind.max_concurrent_connections,
         "RAEMOTE_MAX_BIND_CONNECTIONS",
@@ -476,9 +524,9 @@ fn env_override(config: &mut Config) -> Result<()> {
         let mut parsed = Vec::with_capacity(ports.split(',').count());
         for entry in ports.split(',') {
             let entry = entry.trim();
-            let port = entry.parse::<u16>().with_context(|| {
-                format!("invalid port {entry:?} in RAEMOTE_BIND_ALLOW_PORTS")
-            })?;
+            let port = entry
+                .parse::<u16>()
+                .with_context(|| format!("invalid port {entry:?} in RAEMOTE_BIND_ALLOW_PORTS"))?;
             parsed.push(port);
         }
         config.bind.allow_ports = parsed;
@@ -491,7 +539,10 @@ fn env_override(config: &mut Config) -> Result<()> {
         &mut config.serve.max_concurrent_streams,
         "RAEMOTE_MAX_CONCURRENT_STREAMS",
     );
-    override_from_env(&mut config.serve.rate_limit.refill, "RAEMOTE_RATE_LIMIT_REFILL");
+    override_from_env(
+        &mut config.serve.rate_limit.refill,
+        "RAEMOTE_RATE_LIMIT_REFILL",
+    );
     override_from_env(
         &mut config.serve.rate_limit.interval_ms,
         "RAEMOTE_RATE_LIMIT_INTERVAL_MS",
@@ -500,7 +551,10 @@ fn env_override(config: &mut Config) -> Result<()> {
     override_from_env(&mut config.sshd.enabled, "RAEMOTE_SSHD_ENABLED");
     override_from_env(&mut config.sshd.port, "RAEMOTE_SSHD_PORT");
     override_from_env(&mut config.discovery.enabled, "RAEMOTE_DISCOVERY_ENABLED");
-    override_from_env(&mut config.discovery.interval_secs, "RAEMOTE_DISCOVERY_INTERVAL_SECS");
+    override_from_env(
+        &mut config.discovery.interval_secs,
+        "RAEMOTE_DISCOVERY_INTERVAL_SECS",
+    );
     override_from_env(
         &mut config.discovery.probe_timeout_ms,
         "RAEMOTE_DISCOVERY_PROBE_TIMEOUT_MS",
@@ -525,6 +579,24 @@ fn env_override(config: &mut Config) -> Result<()> {
     override_from_env(
         &mut config.watchdog.max_cooldown_secs,
         "RAEMOTE_WATCHDOG_MAX_COOLDOWN_SECS",
+    );
+    override_from_env(&mut config.push.enabled, "RAEMOTE_PUSH_ENABLED");
+    if let Ok(value) = std::env::var("RAEMOTE_PUSH_RELAY_URL") {
+        config.push.relay_url = value;
+    }
+    if let Ok(value) = std::env::var("RAEMOTE_PUSH_SERVER_TOKEN") {
+        config.push.server_token = value;
+    }
+    if let Ok(value) = std::env::var("RAEMOTE_PUSH_SERVER_ID") {
+        config.push.server_id = value;
+    }
+    override_from_env(
+        &mut config.push.request_timeout_secs,
+        "RAEMOTE_PUSH_TIMEOUT_SECS",
+    );
+    override_from_env(
+        &mut config.push.allow_insecure_loopback,
+        "RAEMOTE_PUSH_ALLOW_INSECURE_LOOPBACK",
     );
     // RUST_LOG is handled by tracing-subscriber EnvFilter, not stored in config.
     Ok(())
@@ -606,6 +678,40 @@ pub fn validate(config: &Config) -> Result<()> {
     if config.watchdog.max_cooldown_secs < config.watchdog.cooldown_secs {
         errors.push("watchdog.max_cooldown_secs must be >= watchdog.cooldown_secs".into());
     }
+    if config.push.request_timeout_secs == 0 {
+        errors.push("push.request_timeout_secs must be > 0".into());
+    }
+    if config.push.enabled {
+        if config.push.relay_url.trim().is_empty() {
+            errors.push("push.relay_url is required when push.enabled is true".into());
+        }
+        if config.push.server_token.trim().is_empty() {
+            errors.push("push.server_token is required when push.enabled is true".into());
+        }
+        if let Err(err) = crate::push::client::validate_relay_url(
+            &config.push.relay_url,
+            config.push.allow_insecure_loopback,
+        ) {
+            errors.push(format!("push.relay_url: {err}"));
+        }
+    }
+    if !config.push.server_token.is_empty() {
+        if config
+            .push
+            .server_token
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            errors
+                .push("push.server_token must not contain whitespace or control characters".into());
+        }
+        if config.push.server_token.len() < 16 && !config.push.allow_insecure_loopback {
+            errors.push(
+                "push.server_token must be at least 16 characters (short tokens are allowed only with push.allow_insecure_loopback)"
+                    .into(),
+            );
+        }
+    }
 
     let mut names = std::collections::HashSet::new();
     for app in &config.apps {
@@ -620,7 +726,10 @@ pub fn validate(config: &Config) -> Result<()> {
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(anyhow::anyhow!("config validation failed:\n  {}", errors.join("\n  ")))
+        Err(anyhow::anyhow!(
+            "config validation failed:\n  {}",
+            errors.join("\n  ")
+        ))
     }
 }
 
@@ -712,10 +821,39 @@ offline_secs = 900
 cooldown_secs = 300
 max_cooldown_secs = 1800
 
+[push]
+# Send notifications through the Raemote push relay (APNs on iOS).
+# `server_token` is a secret issued by the entitlement service; `config show`
+# redacts it. For local development only, plain HTTP to 127.0.0.1/localhost/::1
+# is accepted when allow_insecure_loopback is true.
+enabled = false
+relay_url = ""
+server_token = ""
+server_id = ""
+request_timeout_secs = 10
+allow_insecure_loopback = false
+
 # [[apps]]
 # name = "my_app"
 # port = 3000
 "#
+}
+
+/// A display-only copy with secret config values redacted.
+///
+/// `raemote config show` must never print `push.server_token`. Keep this
+/// function as the single place that decides which values are secret.
+pub fn redacted(config: &Config) -> Config {
+    let mut copy = config.clone();
+    if !copy.push.server_token.is_empty() {
+        copy.push.server_token = "<redacted>".to_string();
+    }
+    copy
+}
+
+/// How a secret config value should be displayed (`set` or `unset`).
+pub fn secret_state(value: &str) -> &'static str {
+    if value.is_empty() { "unset" } else { "set" }
 }
 
 /// The name this server presents to paired devices.
@@ -723,12 +861,7 @@ max_cooldown_secs = 1800
 /// A configured `name` wins; otherwise the machine hostname; otherwise
 /// `raemote-server`.
 pub fn server_name(cfg: &Config) -> String {
-    if let Some(name) = cfg
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-    {
+    if let Some(name) = cfg.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         return name.to_string();
     }
     hostname().unwrap_or_else(|| "raemote-server".to_string())
@@ -790,10 +923,7 @@ mod tests {
             config.network.min_relay_protocol_version,
             RelayProtocolVersionSetting::V2
         );
-        assert_eq!(
-            config.network.min_relay_protocol_version.to_string(),
-            "v2"
-        );
+        assert_eq!(config.network.min_relay_protocol_version.to_string(), "v2");
         assert_eq!("3".parse(), Ok(RelayProtocolVersionSetting::V3));
         assert!("v4".parse::<RelayProtocolVersionSetting>().is_err());
     }
@@ -922,7 +1052,10 @@ mod tests {
         let toml_str = toml::to_string_pretty(&original).unwrap();
         let parsed: Config = toml::from_str(&toml_str).unwrap();
         assert_eq!(original.bind.token_ttl_secs, parsed.bind.token_ttl_secs);
-        assert_eq!(original.serve.max_concurrent_streams, parsed.serve.max_concurrent_streams);
+        assert_eq!(
+            original.serve.max_concurrent_streams,
+            parsed.serve.max_concurrent_streams
+        );
     }
 
     #[test]
@@ -953,16 +1086,28 @@ mod tests {
     #[test]
     fn validation_rejects_duplicate_app_names() {
         let mut config = Config::default();
-        config.apps.push(AppConfig { name: "a".into(), port: 1000 });
-        config.apps.push(AppConfig { name: "a".into(), port: 2000 });
+        config.apps.push(AppConfig {
+            name: "a".into(),
+            port: 1000,
+        });
+        config.apps.push(AppConfig {
+            name: "a".into(),
+            port: 2000,
+        });
         assert!(validate(&config).is_err());
     }
 
     #[test]
     fn validation_accepts_config_with_apps() {
         let mut config = Config::default();
-        config.apps.push(AppConfig { name: "web".into(), port: 3000 });
-        config.apps.push(AppConfig { name: "api".into(), port: 8080 });
+        config.apps.push(AppConfig {
+            name: "web".into(),
+            port: 3000,
+        });
+        config.apps.push(AppConfig {
+            name: "api".into(),
+            port: 8080,
+        });
         validate(&config).unwrap();
     }
 

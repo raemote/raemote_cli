@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use raemote::config::{self, AppConfig};
 use raemote::discovery::listener::Skipped;
 use raemote::discovery::model::Origin;
-use raemote::ipc::{self, AppInfoResponse, Request, Response, StatusResponse};
 use raemote::ipc::unix::IpcClient;
+use raemote::ipc::{self, AppInfoResponse, Request, Response, StatusResponse};
 
 #[derive(Parser)]
 #[command(name = "raemote", version, about = "raemote management CLI")]
@@ -67,6 +67,47 @@ enum Commands {
         /// This is the ProxyCommand mode used by scp, sftp and rsync.
         #[arg(long)]
         proxy: bool,
+    },
+    /// Send a push notification to a paired device (iOS in v1)
+    Notify {
+        /// Phone node id, unique prefix, or display name
+        device_id: String,
+        /// Notification title
+        #[arg(long)]
+        title: String,
+        /// Notification body
+        #[arg(long)]
+        content: String,
+        /// Open this catalog app when the notification is tapped
+        #[arg(long, conflicts_with = "ssh")]
+        app: Option<String>,
+        /// App-relative path to open (requires --app)
+        #[arg(long, requires = "app")]
+        path: Option<String>,
+        /// Open an SSH session when the notification is tapped
+        #[arg(long, conflicts_with = "app")]
+        ssh: bool,
+        /// SSH username (requires --ssh)
+        #[arg(long, requires = "ssh")]
+        user: Option<String>,
+        /// Time to live in seconds (default 3600)
+        #[arg(long, value_name = "SECS")]
+        ttl: Option<u64>,
+        /// APNs collapse id (newer notifications replace older ones)
+        #[arg(long)]
+        collapse: Option<String>,
+        /// Hide the title and body on the lock screen
+        #[arg(long)]
+        private: bool,
+        /// Encrypt and validate without contacting the relay
+        #[arg(long)]
+        dry_run: bool,
+        /// Reuse the message id from a failed attempt
+        #[arg(long, value_name = "UUID")]
+        id: Option<String>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// List or name servers remembered by `connect` and `ssh`
     Servers {
@@ -335,15 +376,36 @@ async fn run(cli: Cli) -> Result<()> {
             ports,
             all,
         } => cmd_pair(no_refresh, json, ttl, ports, all).await,
-        Commands::Connect { target, port, no_open } => {
-            raemote::connector::run(target.as_deref(), port, !no_open).await
-        }
+        Commands::Connect {
+            target,
+            port,
+            no_open,
+        } => raemote::connector::run(target.as_deref(), port, !no_open).await,
         Commands::Ssh { target, proxy } => raemote::ssh_client::run(&target, proxy).await,
+        Commands::Notify {
+            device_id,
+            title,
+            content,
+            app,
+            path,
+            ssh,
+            user,
+            ttl,
+            collapse,
+            private,
+            dry_run,
+            id,
+            json,
+        } => {
+            cmd_notify(
+                device_id, title, content, app, path, ssh, user, ttl, collapse, private, dry_run,
+                id, json,
+            )
+            .await
+        }
         Commands::Servers { command } => match command {
             ServersCommands::List { json } => cmd_servers_list(json),
-            ServersCommands::Rename { target, nickname } => {
-                cmd_servers_rename(&target, &nickname)
-            }
+            ServersCommands::Rename { target, nickname } => cmd_servers_rename(&target, &nickname),
         },
         Commands::Devices { command } => match command {
             DevicesCommands::List { json } => cmd_devices_list(json).await,
@@ -578,7 +640,9 @@ async fn cmd_update(
     }
 
     let exe = std::env::current_exe().context("failed to find the current executable")?;
-    let bin_dir = exe.parent().context("failed to find the install directory")?;
+    let bin_dir = exe
+        .parent()
+        .context("failed to find the install directory")?;
     let custom_bin_dir = !is_default_bin_dir(bin_dir);
     if !check && custom_bin_dir && !dir_is_writable(bin_dir) {
         anyhow::bail!(
@@ -645,15 +709,8 @@ async fn cmd_update(
     let script = temp.path().join("install.sh");
     let url = raemote::update::download_install_script(&source, &script).await?;
     eprintln!("using installer from {url}");
-    raemote::update::run_installer(
-        &script,
-        bin_dir,
-        &source,
-        tag.as_deref(),
-        restart_now,
-        json,
-    )
-    .await?;
+    raemote::update::run_installer(&script, bin_dir, &source, tag.as_deref(), restart_now, json)
+        .await?;
 
     if let Some(release) = release
         && let Ok(path) = raemote::update::cache_path()
@@ -726,6 +783,23 @@ async fn cmd_status(json: bool) -> Result<()> {
                 println!("sshd       : enabled (127.0.0.1:{})", s.sshd_port);
             } else {
                 println!("sshd       : disabled");
+            }
+            if s.push_enabled {
+                println!(
+                    "push       : enabled via {} ({} registered device(s){})",
+                    s.push_relay_url,
+                    s.push_registered_count,
+                    if s.push_token_set {
+                        ""
+                    } else {
+                        ", token missing"
+                    }
+                );
+                if let Some(error) = &s.push_last_error {
+                    println!("push error : {error}");
+                }
+            } else {
+                println!("push       : disabled");
             }
             match s.token_expires_at_unix {
                 Some(exp) if exp > unix_now() => {
@@ -967,10 +1041,11 @@ async fn cmd_devices_list(json: bool) -> Result<()> {
                 println!("{} paired device(s):", devices.len());
                 for device in &devices {
                     println!(
-                        "  {:<24} {}  [{}]",
+                        "  {:<24} {}  [{}]{}",
                         device.name,
                         device.node_id,
-                        format_scope(&device.access)
+                        format_scope(&device.access),
+                        if device.push_registered { "  push" } else { "" }
                     );
                 }
             }
@@ -1062,6 +1137,79 @@ async fn cmd_devices_access(node_id: &str, ports: Option<Vec<u16>>, all: bool) -
     match ipc_request(request).await? {
         Response::Ok => {
             println!("set access for {node_id} to: {}", format_scope(&scope));
+            Ok(())
+        }
+        Response::Error(message) => Err(anyhow::anyhow!("{message}")),
+        resp => Err(anyhow::anyhow!("unexpected response: {resp:?}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_notify(
+    device_id: String,
+    title: String,
+    content: String,
+    app: Option<String>,
+    path: Option<String>,
+    ssh: bool,
+    user: Option<String>,
+    ttl: Option<u64>,
+    collapse: Option<String>,
+    private: bool,
+    dry_run: bool,
+    message_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    if !daemon_running() {
+        eprintln!("daemon is not running");
+        std::process::exit(1);
+    }
+    let target = if let Some(app) = app {
+        Some(raemote::push::envelope::NotifyTarget::App {
+            name: app,
+            path: path.unwrap_or_else(|| "/".to_string()),
+        })
+    } else if ssh {
+        Some(raemote::push::envelope::NotifyTarget::Ssh { user })
+    } else {
+        None
+    };
+    let request = Request::Notify {
+        device_id,
+        title,
+        content,
+        target,
+        ttl_secs: ttl,
+        collapse,
+        private,
+        dry_run,
+        message_id,
+    };
+    match ipc_request(request).await? {
+        Response::Notify(outcome) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                return Ok(());
+            }
+            if outcome.dry_run {
+                println!(
+                    "dry run: id {}, {} bytes, expires in {}s; relay not contacted",
+                    outcome.id,
+                    outcome.payload_size,
+                    outcome.exp.saturating_sub(unix_now())
+                );
+            } else {
+                println!(
+                    "sent notification {} to device {} ({} bytes){}",
+                    outcome.id,
+                    outcome.device_id,
+                    outcome.payload_size,
+                    outcome
+                        .remaining
+                        .map(|r| format!(", {r} left today"))
+                        .unwrap_or_default()
+                );
+            }
             Ok(())
         }
         Response::Error(message) => Err(anyhow::anyhow!("{message}")),
@@ -1231,14 +1379,15 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
                 checks.push(Check::ok("daemon", "running"));
                 status = Some(*s);
             }
-            other => checks.push(Check::fail("daemon", format!("unexpected response: {other:?}"))),
+            other => checks.push(Check::fail(
+                "daemon",
+                format!("unexpected response: {other:?}"),
+            )),
         }
     } else {
-        checks.push(
-            Check::fail("daemon", "not running").with_hint(
-                "start it with `raemote start`, or install the service: `raemote service install`",
-            ),
-        );
+        checks.push(Check::fail("daemon", "not running").with_hint(
+            "start it with `raemote start`, or install the service: `raemote service install`",
+        ));
     }
 
     // Data directory + identity key.
@@ -1256,9 +1405,10 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
                     )
                     .with_hint(format!("chmod 700 {}", dir.display())),
                 ),
-                None => {
-                    checks.push(Check::warn("data dir", format!("could not stat {}", dir.display())))
-                }
+                None => checks.push(Check::warn(
+                    "data dir",
+                    format!("could not stat {}", dir.display()),
+                )),
             }
             #[cfg(not(unix))]
             checks.push(Check::ok("data dir", dir.display().to_string()));
@@ -1410,7 +1560,9 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
                 "watchdog",
                 format!(
                     "{} rebuild(s), last {} at {}",
-                    s.endpoint_restarts, restart.reason, humanize_unix(restart.at_unix)
+                    s.endpoint_restarts,
+                    restart.reason,
+                    humanize_unix(restart.at_unix)
                 ),
             )),
             None => checks.push(Check::ok(
@@ -1420,11 +1572,9 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
         }
 
         if s.discovered_count == 0 {
-            checks.push(
-                Check::warn("discovery", "no web apps found").with_hint(
-                    "make sure your app is running on localhost, then run `raemote discover`",
-                ),
-            );
+            checks.push(Check::warn("discovery", "no web apps found").with_hint(
+                "make sure your app is running on localhost, then run `raemote discover`",
+            ));
         } else {
             checks.push(Check::ok(
                 "discovery",
@@ -1450,7 +1600,10 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
                 Ok(Err(err)) => checks.push(
                     Check::warn(
                         "sshd",
-                        format!("enabled but 127.0.0.1:{} refused the connection: {err}", s.sshd_port),
+                        format!(
+                            "enabled but 127.0.0.1:{} refused the connection: {err}",
+                            s.sshd_port
+                        ),
                     )
                     .with_hint("start sshd, or fix `raemote config set sshd.port`"),
                 ),
@@ -1464,6 +1617,34 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
             }
         } else {
             checks.push(Check::ok("sshd", "disabled"));
+        }
+
+        if s.push_enabled {
+            if !s.push_token_set {
+                checks.push(
+                    Check::fail("push", "enabled but push.server_token is unset").with_hint(
+                        "install the server token from the Raemote app, or set it locally",
+                    ),
+                );
+            } else if s.push_registered_count == 0 {
+                checks.push(
+                    Check::warn("push", "enabled but no device has registered")
+                        .with_hint("enable notifications on the phone, then retry"),
+                );
+            } else {
+                checks.push(Check::ok(
+                    "push",
+                    format!(
+                        "enabled via {} ({} registered device(s))",
+                        s.push_relay_url, s.push_registered_count
+                    ),
+                ));
+            }
+            if let Some(error) = &s.push_last_error {
+                checks.push(Check::warn("push relay", error));
+            }
+        } else {
+            checks.push(Check::ok("push", "disabled"));
         }
 
         match s.token_expires_at_unix {
@@ -1488,12 +1669,12 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
             match s.relay_urls.first() {
                 Some(relay) => match probe_tcp_url(relay, Duration::from_secs(3)).await {
                     Ok(addr) => checks.push(Check::ok("relay", format!("reachable via {addr}"))),
-                    Err(e) => checks.push(
-                        Check::fail("relay", format!("unreachable: {e}")).with_hint(
+                    Err(e) => {
+                        checks.push(Check::fail("relay", format!("unreachable: {e}")).with_hint(
                             "if your network blocks iroh, set an outbound proxy: \
                              `raemote config set network.proxy http://host:port`",
-                        ),
-                    ),
+                        ))
+                    }
                 },
                 None => checks.push(Check::warn("relay", "no relay URL configured")),
             }
@@ -1533,13 +1714,12 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
                 println!("       {:<15} hint: {hint}", "");
             }
         }
-        if verbose
-            && let Some(s) = &status
-        {
+        if verbose && let Some(s) = &status {
             println!();
             println!("relays  : {}", s.relay_urls.join(", "));
             println!("sockets : {}", s.bound_sockets.join(", "));
-            println!("watchdog: {} rebuild(s), endpoint up {}",
+            println!(
+                "watchdog: {} rebuild(s), endpoint up {}",
                 s.endpoint_restarts,
                 humanize_duration(s.endpoint_uptime_secs)
             );
@@ -1578,7 +1758,9 @@ fn cmd_service_uninstall() -> Result<()> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        Err(anyhow::anyhow!("service uninstall is only supported on macOS and Linux"))
+        Err(anyhow::anyhow!(
+            "service uninstall is only supported on macOS and Linux"
+        ))
     }
 }
 
@@ -1729,7 +1911,9 @@ async fn cmd_service_activate(grace_secs: u64, backup_dir: Option<PathBuf>) -> R
 
     let wait = wait_for_idle(Duration::from_secs(grace_secs), &stamp).await;
     if wait.superseded {
-        eprintln!("  a newer install replaced the binaries while this worker waited; leaving activation to it");
+        eprintln!(
+            "  a newer install replaced the binaries while this worker waited; leaving activation to it"
+        );
         write_superseded_status(
             &status_path,
             &installed_version,
@@ -2203,7 +2387,7 @@ async fn cmd_restart() -> Result<()> {
 fn cmd_config_show() -> Result<()> {
     let path = config::config_path(None)?;
     let cfg = config::load(&path)?;
-    let toml = toml::to_string_pretty(&cfg)?;
+    let toml = toml::to_string_pretty(&config::redacted(&cfg))?;
     print!("{toml}");
     Ok(())
 }
@@ -2245,10 +2429,19 @@ fn cmd_config_get(key: &str) -> Result<()> {
         "watchdog.offline_secs" => Some(cfg.watchdog.offline_secs.to_string()),
         "watchdog.cooldown_secs" => Some(cfg.watchdog.cooldown_secs.to_string()),
         "watchdog.max_cooldown_secs" => Some(cfg.watchdog.max_cooldown_secs.to_string()),
+        "push.enabled" => Some(cfg.push.enabled.to_string()),
+        "push.relay_url" => Some(cfg.push.relay_url.clone()),
+        "push.server_token" => Some(config::secret_state(&cfg.push.server_token).to_string()),
+        "push.server_id" => Some(cfg.push.server_id.clone()),
+        "push.request_timeout_secs" => Some(cfg.push.request_timeout_secs.to_string()),
+        "push.allow_insecure_loopback" => Some(cfg.push.allow_insecure_loopback.to_string()),
         _ => None,
     };
     match value {
-        Some(v) => { println!("{v}"); Ok(()) }
+        Some(v) => {
+            println!("{v}");
+            Ok(())
+        }
         None => Err(anyhow::anyhow!("unknown key: {key}")),
     }
 }
@@ -2324,8 +2517,7 @@ async fn cmd_config_set(key: &str, value: &str) -> Result<()> {
             cfg.network.relay_url = (!value.is_empty()).then(|| value.to_string());
         }
         "network.min_relay_protocol_version" => {
-            cfg.network.min_relay_protocol_version =
-                value.parse().map_err(anyhow::Error::msg)?;
+            cfg.network.min_relay_protocol_version = value.parse().map_err(anyhow::Error::msg)?;
         }
         "watchdog.enabled" => {
             cfg.watchdog.enabled = value.parse().context("invalid value")?;
@@ -2341,6 +2533,24 @@ async fn cmd_config_set(key: &str, value: &str) -> Result<()> {
         }
         "watchdog.max_cooldown_secs" => {
             cfg.watchdog.max_cooldown_secs = value.parse().context("invalid value")?;
+        }
+        "push.enabled" => {
+            cfg.push.enabled = value.parse().context("invalid value")?;
+        }
+        "push.relay_url" => {
+            cfg.push.relay_url = value.to_string();
+        }
+        "push.server_token" => {
+            cfg.push.server_token = value.to_string();
+        }
+        "push.server_id" => {
+            cfg.push.server_id = value.to_string();
+        }
+        "push.request_timeout_secs" => {
+            cfg.push.request_timeout_secs = value.parse().context("invalid value")?;
+        }
+        "push.allow_insecure_loopback" => {
+            cfg.push.allow_insecure_loopback = value.parse().context("invalid value")?;
         }
         _ => return Err(anyhow::anyhow!("unknown key: {key}")),
     }
@@ -2573,7 +2783,10 @@ async fn resolve_origin(target: &str) -> Result<Origin> {
 /// A plain reload only *triggers* a rescan, so an immediate `apps list` can
 /// still be stale (and a scan already in flight may have started with the old
 /// config). Polling until `check` passes gives deterministic CLI output.
-async fn save_and_wait(cfg: &config::Config, check: impl Fn(&[AppInfoResponse]) -> bool) -> Result<()> {
+async fn save_and_wait(
+    cfg: &config::Config,
+    check: impl Fn(&[AppInfoResponse]) -> bool,
+) -> Result<()> {
     let dir = config::ensure_config_dir()?;
     config::save(cfg, &dir.join("config.toml"))?;
     if !daemon_running() {
@@ -2708,12 +2921,7 @@ mod tests {
     #[test]
     fn update_parses_check_and_source() {
         let cli = Cli::parse_from([
-            "raemote",
-            "update",
-            "--check",
-            "--json",
-            "--source",
-            "github",
+            "raemote", "update", "--check", "--json", "--source", "github",
         ]);
         match cli.command {
             Commands::Update {

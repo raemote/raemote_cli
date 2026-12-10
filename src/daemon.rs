@@ -9,22 +9,23 @@ use anyhow::{Context, Result};
 use iroh::Endpoint;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{Notify, mpsc};
 use tracing_subscriber::EnvFilter;
 
-use crate::auth::{scope_from_ports, AuthState};
-use crate::bind::{BindHandler, BIND_ALPN};
+use crate::auth::{AuthState, scope_from_ports};
+use crate::bind::{BIND_ALPN, BindHandler};
 use crate::catalog::Catalog;
 use crate::config::{self, Config};
 use crate::discovery::{self, DiscoveryEngine};
-use crate::http::{AppState, ServeHandler, SERVE_ALPN};
+use crate::http::{AppState, SERVE_ALPN, ServeHandler};
 use crate::ipc::unix::IpcHandler;
 use crate::ipc::{
     self, AppInfoResponse, DiscoverReportResponse, ReloadResponse, Request, Response,
     StatusResponse, TokenResponse,
 };
+use crate::push::{NotifyRequest, PushService};
 use crate::qr::print_binding;
-use crate::ssh::{SshHandler, SSH_ALPN};
+use crate::ssh::{SSH_ALPN, SshHandler};
 use crate::watchdog::{EndpointHandle, HealRequest, RelayActorSignal, RelayActorWedgeLayer};
 
 /// How long `DiscoverNow` waits for a scan to complete.
@@ -52,6 +53,8 @@ struct DaemonState {
     shutdown: Arc<Notify>,
     /// Why the last discovery scan skipped each listening socket.
     last_scan: Arc<RwLock<Vec<discovery::listener::Skipped>>>,
+    /// Push registration and relay orchestration.
+    push: Arc<PushService>,
 }
 
 impl DaemonState {
@@ -89,6 +92,7 @@ impl IpcHandler for DaemonState {
                     let cfg = self.config.read().expect("config poisoned");
                     (config::server_name(&cfg), cfg.sshd.enabled, cfg.sshd.port)
                 };
+                let push_status = self.push.status();
                 Response::Status(Box::new(StatusResponse {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     name: server_name,
@@ -123,15 +127,19 @@ impl IpcHandler for DaemonState {
                     relay_connected: crate::watchdog::relay_connected(&self.endpoints.endpoint()),
                     endpoint_uptime_secs: self.endpoints.uptime().as_secs(),
                     endpoint_restarts: self.endpoints.restarts(),
-                    endpoint_last_restart: self
-                        .endpoints
-                        .last_restart()
-                        .map(|r| ipc::EndpointRestart {
+                    endpoint_last_restart: self.endpoints.last_restart().map(|r| {
+                        ipc::EndpointRestart {
                             reason: r.reason,
                             at_unix: r.at_unix,
-                        }),
+                        }
+                    }),
                     sshd_enabled,
                     sshd_port,
+                    push_enabled: push_status.enabled,
+                    push_relay_url: push_status.relay_url,
+                    push_token_set: push_status.token_set,
+                    push_registered_count: push_status.registered_devices,
+                    push_last_error: push_status.last_error,
                 }))
             }
             Request::GetToken => match self.auth.current_token_info() {
@@ -204,6 +212,41 @@ impl IpcHandler for DaemonState {
                 }
                 Err(_) => Response::Error(format!("invalid node id: {node_id}")),
             },
+            Request::Notify {
+                device_id,
+                title,
+                content,
+                target,
+                ttl_secs,
+                collapse,
+                private,
+                dry_run,
+                message_id,
+            } => match crate::push::resolve_device(&self.auth, &device_id) {
+                Ok(node) => match self
+                    .push
+                    .notify(
+                        &self.auth,
+                        NotifyRequest {
+                            node,
+                            title,
+                            content,
+                            target,
+                            ttl_secs,
+                            collapse,
+                            private,
+                            dry_run,
+                            message_id,
+                        },
+                    )
+                    .await
+                {
+                    Ok(outcome) => Response::Notify(outcome),
+                    Err(err) => Response::Error(err.to_string()),
+                },
+                Err(err) => Response::Error(err.to_string()),
+            },
+            Request::PushStatus => Response::PushStatus(self.push.status()),
             Request::Reload => match config::reload(&self.config_path) {
                 Ok(new_cfg) => {
                     if let Err(e) = config::validate(&new_cfg) {
@@ -262,6 +305,7 @@ impl IpcHandler for DaemonState {
                         node_id: d.node_id.to_string(),
                         name: d.name,
                         access: self.auth.scope_for(d.node_id),
+                        push_registered: self.push.is_registered(d.node_id),
                     })
                     .collect();
                 Response::Devices(devices)
@@ -273,10 +317,29 @@ impl IpcHandler for DaemonState {
                         // that will never be authorized again: drop it now
                         // rather than hold it for the daemon's lifetime.
                         self.limiters.forget(id);
+                        match self.push.unregister(id).await {
+                            Ok(outcome) if outcome.warning.is_some() => tracing::warn!(
+                                node = %id.fmt_short(),
+                                warning = ?outcome.warning,
+                                "removed local push registration; relay cleanup failed"
+                            ),
+                            Ok(_) => {}
+                            Err(err) => tracing::warn!(
+                                node = %id.fmt_short(),
+                                "failed to remove push registration: {err:#}"
+                            ),
+                        }
                         // A pinned pairing token cannot have its value
                         // rotated by the daemon: the owner must unset it or
                         // re-mint deliberately.
-                        if self.config.read().expect("config poisoned").bind.token.is_some() {
+                        if self
+                            .config
+                            .read()
+                            .expect("config poisoned")
+                            .bind
+                            .token
+                            .is_some()
+                        {
                             tracing::warn!(
                                 "device {node_id} revoked; note: bind.token is pinned, so the token value stays valid until the config changes"
                             );
@@ -413,10 +476,7 @@ fn spawn_router(endpoint: &Endpoint, inputs: RouterInputs) -> Router {
                 limiters,
             ),
         )
-        .accept(
-            SSH_ALPN,
-            SshHandler::new(auth, config, active_connections),
-        )
+        .accept(SSH_ALPN, SshHandler::new(auth, config, active_connections))
         .spawn()
 }
 
@@ -431,11 +491,7 @@ pub async fn run() -> Result<()> {
         .ok()
         .and_then(|c| c.log.level.clone());
     let relay_signal = Arc::new(RelayActorSignal::default());
-    let _log_guard = init_tracing(
-        &log_dir,
-        config_log_level.as_deref(),
-        relay_signal.clone(),
-    )?;
+    let _log_guard = init_tracing(&log_dir, config_log_level.as_deref(), relay_signal.clone())?;
 
     // Single-instance guard: refuse to start a second daemon against the same
     // state directory (the OS releases this lock if we exit or crash).
@@ -445,9 +501,7 @@ pub async fn run() -> Result<()> {
             let pid = crate::lock::owner_pid()
                 .map(|p| format!(" (pid {p})"))
                 .unwrap_or_default();
-            anyhow::bail!(
-                "raemoted is already running{pid}; refusing to start a second instance"
-            );
+            anyhow::bail!("raemoted is already running{pid}; refusing to start a second instance");
         }
     };
 
@@ -493,15 +547,25 @@ pub async fn run() -> Result<()> {
     // when that device is revoked.
     let limiters = crate::http::LimiterRegistry::new();
 
-    let state = Arc::new(AppState::with_discovery(
+    let push = Arc::new(PushService::new(
         config.clone(),
         catalog.clone(),
+        secret_key.clone(),
         endpoint.id(),
-        Some(crate::http::DiscoveryHandle {
-            trigger: discovery_trigger.clone(),
-            generation: catalog_generation.clone(),
-        }),
-    ));
+    )?);
+
+    let state = Arc::new(
+        AppState::with_discovery(
+            config.clone(),
+            catalog.clone(),
+            endpoint.id(),
+            Some(crate::http::DiscoveryHandle {
+                trigger: discovery_trigger.clone(),
+                generation: catalog_generation.clone(),
+            }),
+        )
+        .with_push(push.clone()),
+    );
 
     // The knob is applied at handler construction (it cannot change during a
     // run; reload reports it as restart-required instead of silently relying
@@ -639,6 +703,7 @@ pub async fn run() -> Result<()> {
         config_path,
         shutdown: shutdown.clone(),
         last_scan,
+        push,
     };
 
     // Spawn IPC server
@@ -697,11 +762,13 @@ fn init_tracing(
     // `RUST_LOG` wins; otherwise the `[log] level` config knob applies; when
     // neither is set the default is `info` so the log file is useful out of the
     // box.
-    let mut filter = EnvFilter::try_from_default_env().or_else(|_| {
-        config_level
-            .and_then(|level| EnvFilter::try_new(level).ok())
-            .ok_or(())
-    }).unwrap_or_else(|_| EnvFilter::new("info"));
+    let mut filter = EnvFilter::try_from_default_env()
+        .or_else(|_| {
+            config_level
+                .and_then(|level| EnvFilter::try_new(level).ok())
+                .ok_or(())
+        })
+        .unwrap_or_else(|_| EnvFilter::new("info"));
     if let Ok(directive) = "iroh::socket::transports::relay=warn".parse() {
         filter = filter.add_directive(directive);
     }

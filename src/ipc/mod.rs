@@ -47,6 +47,29 @@ pub enum Request {
         /// Restrict to these ports. `None` grants every app.
         allow_ports: Option<Vec<u16>>,
     },
+    /// Send a push notification to one paired device.
+    Notify {
+        /// Phone node id, unique prefix, or display name.
+        device_id: String,
+        /// Notification title.
+        title: String,
+        /// Notification body.
+        content: String,
+        /// Tap destination.
+        target: Option<crate::push::envelope::NotifyTarget>,
+        /// Time to live in seconds.
+        ttl_secs: Option<u64>,
+        /// Optional APNs collapse id.
+        collapse: Option<String>,
+        /// Hide the lock-screen preview.
+        private: bool,
+        /// Encrypt and validate only.
+        dry_run: bool,
+        /// Reuse a message id after a failed attempt.
+        message_id: Option<String>,
+    },
+    /// Report push configuration and registration state.
+    PushStatus,
     /// Reload config from disk.
     Reload,
     /// List authorized node IDs.
@@ -95,6 +118,12 @@ pub enum Response {
     Apps(Vec<AppInfoResponse>),
     /// Merged catalog apps plus the discovery skip report.
     DiscoverReport(DiscoverReportResponse),
+    /// Push registration state for one device.
+    PushRegistration(crate::push::PushRegistrationView),
+    /// Server-wide push diagnostics.
+    PushStatus(crate::push::PushStatus),
+    /// A notification was encrypted (and possibly sent).
+    Notify(crate::push::NotifyOutcome),
 }
 
 /// Daemon status, returned for [`Request::Status`].
@@ -151,6 +180,21 @@ pub struct StatusResponse {
     /// Loopback sshd port the daemon forwards to (0 on an older daemon).
     #[serde(default, alias = "ssh_port")]
     pub sshd_port: u16,
+    /// Whether outbound push notifications are enabled.
+    #[serde(default)]
+    pub push_enabled: bool,
+    /// Configured push relay URL.
+    #[serde(default)]
+    pub push_relay_url: String,
+    /// Whether a push server token is configured (never the value).
+    #[serde(default)]
+    pub push_token_set: bool,
+    /// Number of local device push registrations.
+    #[serde(default)]
+    pub push_registered_count: usize,
+    /// Last push relay error.
+    #[serde(default)]
+    pub push_last_error: Option<String>,
 }
 
 /// One endpoint rebuild performed by the watchdog.
@@ -202,6 +246,9 @@ pub struct DeviceInfo {
     pub name: String,
     /// What this device may reach.
     pub access: crate::auth::Scope,
+    /// Whether this device has a local push registration.
+    #[serde(default)]
+    pub push_registered: bool,
 }
 
 /// Pairing token details, returned by [`Request::GetToken`] and
