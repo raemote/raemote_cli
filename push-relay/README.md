@@ -76,12 +76,35 @@ cargo run -p raemote-push-relay -- \
   --apns-key ./AuthKey_XXXXXXXXXX.p8 \
   --apns-key-id XXXXXXXXXX \
   --apns-team-id XXXXXXXXXX \
-  --apns-topic top.raemote.connector
+  --apns-topic top.raemote.connector \
+  --apple-product-id com.raemote.premium.monthly \
+  --apple-product-id com.raemote.premium.yearly
 ```
 
 The `.p8` is an APNs Auth Key from the Apple Developer portal. Do not commit
 it. Development builds use the sandbox host; TestFlight/App Store builds use
 `--apns-env production`.
+
+## App Store Server Notifications V2
+
+`POST /v1/apple/notifications` verifies the signed notification before it can
+change an account:
+
+- the ES256 JWS must be signed by a leaf carrying Apple's App Store marker OID
+  (`1.2.840.113635.100.6.11.1`), issued by an intermediate carrying Apple's
+  WWDR marker OID (`1.2.840.113635.100.6.2.1`), chained to the pinned
+  **Apple Root CA - G3** certificate;
+- the outer notification and the inner transaction JWS are both verified;
+- the bundle id must be one of the `--apns-topic` values, and the product id
+  must be one of the `--apple-product-id` values;
+- the notification environment must match the relay's `--apns-env`
+  (`development` accepts `Sandbox`, `production` accepts `Production`);
+- `appAccountToken` is required, and the transaction cannot move an existing
+  `originalTransactionId` to a different Raemote account.
+
+When no `--apple-product-id` is supplied, the endpoint fails closed with
+`apple_verification_unconfigured`; the `admin set-plan` commands remain an
+operator-only development path, never a public grant.
 
 ## Production notes
 
@@ -96,6 +119,7 @@ it. Development builds use the sandbox host; TestFlight/App Store builds use
 - `POST /v1/servers` (public self-enrollment) is intentionally disabled.
   Account/server issuance is operator-only until the App Store entitlement
   service and App Attest work land.
-- App Store Server Notifications fail closed with
-  `apple_verification_unconfigured` until a vetted JWS/certificate-chain
-  verifier is installed. The relay never accepts self-claimed plans.
+- App Store Server Notifications fail closed until
+  `--apple-product-id` is configured. The relay never accepts self-claimed
+  plans, and `admin set-plan` is for local development and support actions
+  only.
