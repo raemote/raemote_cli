@@ -21,6 +21,7 @@ clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = "2"
 hmac = "0.12"
 jsonwebtoken = "9"
+p256 = "0.13.2"
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
 serde = { version = "1", features = ["derive"] }
@@ -32,9 +33,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+x509-parser = { version = "0.18.1", features = ["verify"] }
 
 [dev-dependencies]
 ed25519-dalek = "2"
 http-body-util = "0.1"
+rcgen = "0.14.10"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

@@ -23,7 +23,9 @@ use apns::{ApnsSender, MockApns, RealApns, parse_environment};
 use clap::{Args, Parser, Subcommand};
 use crypto::MasterKey;
 use db::Database;
-use entitlement::UnconfiguredAppleVerifier;
+use entitlement::{
+    AppleNotificationVerifier, ConfiguredAppleVerifier, UnconfiguredAppleVerifier,
+};
 
 /// Push relay and entitlement service.
 #[derive(Debug, Parser)]
@@ -85,8 +87,18 @@ struct ServeArgs {
     apns_team_id: Option<String>,
 
     /// Allowed APNs topic/bundle id. Repeat for more than one build.
+    /// The same list is used as the App Store notification bundle allowlist.
     #[arg(long = "apns-topic", default_value = "top.raemote.connector")]
     apns_topics: Vec<String>,
+
+    /// Auto-renewable subscription product id. Repeat or comma-separate.
+    /// When omitted, App Store notification verification stays disabled.
+    #[arg(
+        long = "apple-product-id",
+        env = "RAEMOTE_RELAY_APPLE_PRODUCT_IDS",
+        value_delimiter = ','
+    )]
+    apple_product_ids: Vec<String>,
 
     /// Write APNs requests to this JSONL file instead of contacting Apple.
     #[arg(long, conflicts_with_all = ["apns_key", "apns_key_id", "apns_team_id"])]
@@ -244,13 +256,26 @@ async fn serve(args: ServeArgs) -> Result<()> {
         }
     };
 
+    let apple: Arc<dyn AppleNotificationVerifier> = if args.apple_product_ids.is_empty() {
+        tracing::warn!(
+            "no --apple-product-id configured; App Store notification verification is disabled"
+        );
+        Arc::new(UnconfiguredAppleVerifier)
+    } else {
+        Arc::new(ConfiguredAppleVerifier::new(
+            topics.clone(),
+            args.apple_product_ids.clone(),
+            environment,
+        )?)
+    };
+
     let state = server::AppState::new(
         db,
         apns,
         master,
         topics,
         environment,
-        Arc::new(UnconfiguredAppleVerifier),
+        apple,
     );
     let app = server::router(state);
     let listener = tokio::net::TcpListener::bind(args.listen)
