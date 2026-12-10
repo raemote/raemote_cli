@@ -212,22 +212,24 @@ AES-256-GCM key before sending anything. The relay sees routing metadata and
 ciphertext, never the notification content; APNs carries the same ciphertext to
 the phone, and the iOS Notification Service Extension decrypts it locally.
 
-The relay and entitlement service are separate deployables and live in
-[`raemote_infra`](https://github.com/raemote/raemote_infra). That repository is
-also the self-hosting entry point; it is not required to build or run
-`raemote_cli`.
+The public push relay lives in
+[`raemote_push_relay`](https://github.com/raemote/raemote_push_relay). It is the
+self-hosting entry point and is not required to build or run `raemote_cli`.
+The hosted entitlement service (App Store verification, plans, refunds) is
+private and is not needed by a self-hoster.
 
-1. Clone the infrastructure repository and start the relay locally (no Apple
+1. Clone the public relay repository and start it locally (no Apple
    account needed for the mock path):
 
    ```sh
-   git clone https://github.com/raemote/raemote_infra.git
-   cd raemote_infra
+   git clone https://github.com/raemote/raemote_push_relay.git
+   cd raemote_push_relay
    cargo run -p raemote-push-relay -- \
      --listen 127.0.0.1:8787 \
      --database ./dev.sqlite \
      --mock-apns ./dev-apns.jsonl \
      --apns-topic top.raemote.connector \
+     --admin-token dev-admin-token-at-least-16 \
      --dev-server-node <server-node-id> \
      --dev-server-token dev-token-at-least-16
    ```
@@ -260,14 +262,15 @@ also the self-hosting entry point; it is not required to build or run
 daily push limit, and the last entitlement-refresh error. The relay remains the
 source of truth and enforces quota on every request; the local cache is only for
 diagnostics. The relay operator/development guide is in
-[`raemote_infra/crates/raemote-push-relay/README.md`](https://github.com/raemote/raemote_infra/tree/main/crates/raemote-push-relay).
+[`raemote_push_relay/crates/raemote-push-relay/README.md`](https://github.com/raemote/raemote_push_relay/tree/main/crates/raemote-push-relay).
 
-In the self-serve iOS flow, the phone does not need to reach the relay directly
-to enroll the server. It asks the paired daemon for a node-possession proof
-(`POST /_hub/push/enroll`), exchanges that proof plus the invisible account
-verifier for a server-scoped token, and installs the token back over iroh
-(`PUT /_hub/push/credential`). The daemon then owns the token in `config.toml`;
-the token is scoped to one account and one node, and cannot purchase, manage the
+In the hosted self-serve iOS flow, the phone does not need to reach the relay
+directly to enroll the server. It asks the paired daemon for a node-possession
+proof (`POST /_hub/push/enroll`), sends that proof plus the invisible account
+verifier to the private entitlement service for a server-scoped token, and
+installs the token back over iroh (`PUT /_hub/push/credential`). The daemon then
+owns the token in `config.toml`; the token is scoped to one account and one
+node, and cannot purchase, manage the
 account, or issue another server credential.
 
 Push is deliberately separate from SSH and web-app access. Core SSH, app
