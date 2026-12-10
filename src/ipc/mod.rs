@@ -195,6 +195,15 @@ pub struct StatusResponse {
     /// Last push relay error.
     #[serde(default)]
     pub push_last_error: Option<String>,
+    /// Entitlement-service server id (not a secret).
+    #[serde(default)]
+    pub push_server_id: String,
+    /// The last entitlement snapshot, when one has been fetched.
+    #[serde(default)]
+    pub push_entitlement: Option<crate::push::EntitlementSnapshot>,
+    /// Why the last entitlement refresh failed, if it did.
+    #[serde(default)]
+    pub push_entitlement_error: Option<String>,
 }
 
 /// One endpoint rebuild performed by the watchdog.

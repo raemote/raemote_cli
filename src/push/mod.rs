@@ -14,17 +14,18 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::auth::AuthState;
 use crate::catalog::Catalog;
 use crate::config::Config;
 
-use self::client::{RelayClient, RelayError};
+use self::client::{Entitlement, RelayClient, RelayError};
 use self::envelope::{
     DEFAULT_TTL_SECS, Envelope, EnvelopeAad, MAX_APNS_PAYLOAD_BYTES, MAX_TTL_SECS, MIN_TTL_SECS,
     NotifyTarget, Plaintext, PushEnvironment, b64_decode, b64_encode, decode_key,
-    estimated_apns_payload_size, new_message_id, new_nonce, unix_now, validate_app_path,
-    validate_collapse, validate_key_id, validate_username,
+    enrollment_canonical, estimated_apns_payload_size, new_message_id, new_nonce, unix_now,
+    validate_app_path, validate_collapse, validate_key_id, validate_username,
 };
 use self::registry::{PushKey, PushRegistration, PushRegistry};
 
@@ -68,6 +69,50 @@ pub struct PushRegistrationView {
     pub relay_url: String,
 }
 
+/// One server credential installed by a paired phone over the iroh channel.
+///
+/// This is the v1 self-serve path: the phone obtains a server-scoped token from
+/// the entitlement service, then sends it here. The credential never travels
+/// through an unauthenticated channel.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallCredentialRequest {
+    /// Entitlement-service server id.
+    pub server_id: String,
+    /// Server-scoped bearer token.
+    pub server_token: String,
+    /// Push relay base URL.
+    pub relay_url: String,
+}
+
+/// Public view of an installed server credential (never the token).
+#[derive(Debug, Clone, Serialize)]
+pub struct InstalledCredentialView {
+    /// Whether push is enabled after the install.
+    pub enabled: bool,
+    /// The installed server id.
+    pub server_id: String,
+    /// The normalized relay URL.
+    pub relay_url: String,
+}
+
+/// Proof that this server holds the private key for its iroh node id.
+///
+/// The phone forwards this to the entitlement service when it asks for a
+/// server-scoped credential, so knowing a public node id is not enough to
+/// pre-enroll (and squat) someone else's server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollmentProof {
+    /// 64-character lowercase hex node id.
+    pub node: String,
+    /// Unix seconds.
+    pub timestamp: u64,
+    /// 16 random bytes, base64url without padding.
+    pub nonce: String,
+    /// Ed25519 signature over [`envelope::enrollment_canonical`].
+    pub signature: String,
+}
+
 /// Diagnostics for `raemote status` / `doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushStatus {
@@ -79,11 +124,33 @@ pub struct PushStatus {
     pub token_set: bool,
     /// Relay base URL.
     pub relay_url: String,
+    /// Entitlement-service server id (not a secret).
+    pub server_id: String,
+    /// The last entitlement snapshot, when one has been fetched.
+    pub entitlement: Option<EntitlementSnapshot>,
+    /// Why the last entitlement refresh failed, if it did.
+    pub entitlement_error: Option<String>,
     /// Number of local device registrations.
     pub registered_devices: usize,
     /// Last relay/notify error, if any.
     pub last_error: Option<String>,
 }
+
+/// A server entitlement snapshot plus when it was fetched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntitlementSnapshot {
+    /// The relay's effective plan view.
+    #[serde(flatten)]
+    pub entitlement: Entitlement,
+    /// Unix time the snapshot was fetched.
+    pub fetched_at: u64,
+}
+
+/// How often the daemon refreshes its entitlement snapshot.
+///
+/// The relay remains the source of truth, so this cache is only for UI and
+/// diagnostics. A stale snapshot never authorizes a push.
+pub const ENTITLEMENT_REFRESH_SECS: u64 = 10 * 60;
 
 /// One notify request. The daemon resolves `device_id` before filling this in.
 #[derive(Debug, Clone)]
@@ -153,6 +220,8 @@ pub struct PushService {
     secret: SecretKey,
     node_id: EndpointId,
     last_error: Arc<RwLock<Option<String>>>,
+    entitlement: Arc<RwLock<Option<EntitlementSnapshot>>>,
+    entitlement_error: Arc<RwLock<Option<String>>>,
 }
 
 impl std::fmt::Debug for PushService {
@@ -179,12 +248,32 @@ impl PushService {
             secret,
             node_id,
             last_error: Arc::new(RwLock::new(None)),
+            entitlement: Arc::new(RwLock::new(None)),
+            entitlement_error: Arc::new(RwLock::new(None)),
         })
     }
 
     /// The local registry (used by status and tests).
     pub fn registry(&self) -> &PushRegistry {
         &self.registry
+    }
+
+    /// Build a short-lived proof that this server owns its node key.
+    ///
+    /// Only a paired device can call the HTTP route that exposes this; the
+    /// signature is useless without the server's private key.
+    pub fn enrollment_proof(&self) -> EnrollmentProof {
+        let node = self.node_id.to_string();
+        let timestamp = unix_now();
+        let nonce = b64_encode(&rand::random::<[u8; 16]>());
+        let canonical = enrollment_canonical(&node, timestamp, &nonce);
+        let signature = b64_encode(&self.secret.sign(canonical.as_bytes()).to_bytes());
+        EnrollmentProof {
+            node,
+            timestamp,
+            nonce,
+            signature,
+        }
     }
 
     /// Build a relay client from the current config.
@@ -337,8 +426,89 @@ impl PushService {
             relay_configured: !cfg.push.relay_url.trim().is_empty(),
             token_set: !cfg.push.server_token.is_empty(),
             relay_url: cfg.push.relay_url.clone(),
+            server_id: cfg.push.server_id.clone(),
+            entitlement: self
+                .entitlement
+                .read()
+                .expect("entitlement poisoned")
+                .clone(),
+            entitlement_error: self
+                .entitlement_error
+                .read()
+                .expect("entitlement_error poisoned")
+                .clone(),
             registered_devices: self.registry.count(),
             last_error: self.last_error.read().expect("last_error poisoned").clone(),
+        }
+    }
+
+    /// Refresh the server's entitlement snapshot from the relay.
+    ///
+    /// This is deliberately advisory: push authorization and quota are still
+    /// enforced by the relay on every request. A failure keeps the previous
+    /// snapshot and records the error for `status`/`doctor`.
+    pub async fn refresh_entitlement(&self) -> Result<Option<EntitlementSnapshot>> {
+        let server_id = {
+            let cfg = self.config.read().expect("config poisoned");
+            cfg.push.server_id.trim().to_string()
+        };
+        let Some(client) = self.client().map_err(|err| anyhow::anyhow!("{err}"))? else {
+            *self
+                .entitlement_error
+                .write()
+                .expect("entitlement_error poisoned") = None;
+            return Ok(None);
+        };
+        if server_id.is_empty() {
+            let message =
+                "push.server_id is not configured; cannot refresh the entitlement snapshot";
+            *self
+                .entitlement_error
+                .write()
+                .expect("entitlement_error poisoned") = Some(message.to_string());
+            bail!(message);
+        }
+        match client.entitlement(&server_id).await {
+            Ok(entitlement) => {
+                let snapshot = EntitlementSnapshot {
+                    entitlement,
+                    fetched_at: unix_now(),
+                };
+                *self.entitlement.write().expect("entitlement poisoned") = Some(snapshot.clone());
+                *self
+                    .entitlement_error
+                    .write()
+                    .expect("entitlement_error poisoned") = None;
+                Ok(Some(snapshot))
+            }
+            Err(err) => {
+                *self
+                    .entitlement_error
+                    .write()
+                    .expect("entitlement_error poisoned") = Some(err.to_string());
+                Err(anyhow::anyhow!("{err}"))
+            }
+        }
+    }
+
+    /// Refresh immediately, then every [`ENTITLEMENT_REFRESH_SECS`] until
+    /// shutdown. Configuration reload can change the relay/token; each pass
+    /// rebuilds the client from the current config.
+    pub async fn refresh_entitlement_until_shutdown(&self, shutdown: Arc<Notify>) {
+        loop {
+            match self.refresh_entitlement().await {
+                Ok(Some(snapshot)) => tracing::info!(
+                    plan = %snapshot.entitlement.plan,
+                    status = %snapshot.entitlement.status,
+                    "push entitlement snapshot refreshed"
+                ),
+                Ok(None) => {}
+                Err(error) => tracing::warn!("push entitlement refresh failed: {error:#}"),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(ENTITLEMENT_REFRESH_SECS)) => {}
+                _ = shutdown.notified() => break,
+            }
         }
     }
 
@@ -506,6 +676,8 @@ impl Clone for PushService {
             secret: self.secret.clone(),
             node_id: self.node_id,
             last_error: self.last_error.clone(),
+            entitlement: self.entitlement.clone(),
+            entitlement_error: self.entitlement_error.clone(),
         }
     }
 }
@@ -586,7 +758,7 @@ fn validate_topic(topic: &str) -> Result<()> {
 
 fn normalize_apns_token(token: &str) -> Result<String> {
     let token = token.trim();
-    if token.len() < 2 || token.len() > 400 || token.len() % 2 != 0 {
+    if token.len() < 2 || token.len() > 400 || !token.len().is_multiple_of(2) {
         bail!("APNs token must be hex and at most 200 bytes");
     }
     if !token.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -619,6 +791,8 @@ pub fn key_id_of(registration: &PushRegistration) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
 
     #[test]
     fn resolves_full_ids_prefixes_and_names() {
@@ -641,5 +815,115 @@ mod tests {
         assert_eq!(normalize_apns_token("AABBCC").unwrap(), "aabbcc");
         assert!(normalize_apns_token("abc").is_err());
         assert!(normalize_apns_token("zz").is_err());
+    }
+
+    #[test]
+    fn enrollment_proof_can_only_be_made_by_the_server_key() {
+        let mut config = Config::default();
+        config.push.enabled = false;
+        let secret = SecretKey::from_bytes(&[9; 32]);
+        let service = PushService::new(
+            Arc::new(RwLock::new(config)),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret.clone(),
+            secret.public(),
+        )
+        .unwrap();
+        let proof = service.enrollment_proof();
+        assert_eq!(proof.node, secret.public().to_string());
+        assert_eq!(b64_decode(&proof.nonce).unwrap().len(), 16);
+        let public = ed25519_dalek::VerifyingKey::from_bytes(
+            &envelope::decode_lower_hex(&proof.node)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+        .unwrap();
+        let canonical = enrollment_canonical(&proof.node, proof.timestamp, &proof.nonce);
+        let signature: [u8; 64] = b64_decode(&proof.signature).unwrap().try_into().unwrap();
+        public
+            .verify_strict(
+                canonical.as_bytes(),
+                &ed25519_dalek::Signature::from_bytes(&signature),
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refreshes_and_caches_the_entitlement_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_id = "22222222-2222-4222-8222-222222222222";
+        let response = serde_json::json!({
+            "account_id": "11111111-1111-4111-8111-111111111111",
+            "plan": "premium",
+            "status": "active",
+            "valid_until": unix_now() + 3600,
+            "limits": { "push_per_day": 1000, "devices": 10, "servers": 10 }
+        })
+        .to_string();
+        let expected_path = format!("/v1/servers/{server_id}/entitlement");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 16 * 1024];
+            let n = stream.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("POST /v1/servers/"));
+            assert!(request.contains(&expected_path));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let mut config = Config::default();
+        config.push.enabled = true;
+        config.push.relay_url = format!("http://{addr}");
+        config.push.server_token = "local-dev-server-token".into();
+        config.push.server_id = server_id.into();
+        config.push.allow_insecure_loopback = true;
+        let secret = SecretKey::from_bytes(&[5; 32]);
+        let service = PushService::new(
+            Arc::new(RwLock::new(config)),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret.clone(),
+            secret.public(),
+        )
+        .unwrap();
+
+        let snapshot = service.refresh_entitlement().await.unwrap().unwrap();
+        assert_eq!(snapshot.entitlement.plan, "premium");
+        assert_eq!(snapshot.entitlement.limits.push_per_day, 1000);
+        let status = service.status();
+        assert_eq!(status.server_id, server_id);
+        assert_eq!(status.entitlement.unwrap().entitlement.status, "active");
+        assert!(status.entitlement_error.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_entitlement_refresh_is_visible_in_status() {
+        let mut config = Config::default();
+        config.push.enabled = true;
+        config.push.relay_url = "http://127.0.0.1:9".into();
+        config.push.server_token = "local-dev-server-token".into();
+        config.push.server_id = "22222222-2222-4222-8222-222222222222".into();
+        config.push.allow_insecure_loopback = true;
+        config.push.request_timeout_secs = 1;
+        let secret = SecretKey::from_bytes(&[6; 32]);
+        let service = PushService::new(
+            Arc::new(RwLock::new(config)),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret.clone(),
+            secret.public(),
+        )
+        .unwrap();
+
+        assert!(service.refresh_entitlement().await.is_err());
+        let status = service.status();
+        assert!(status.entitlement.is_none());
+        assert!(status.entitlement_error.is_some());
     }
 }

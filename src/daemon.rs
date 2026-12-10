@@ -140,6 +140,9 @@ impl IpcHandler for DaemonState {
                     push_token_set: push_status.token_set,
                     push_registered_count: push_status.registered_devices,
                     push_last_error: push_status.last_error,
+                    push_server_id: push_status.server_id,
+                    push_entitlement: push_status.entitlement,
+                    push_entitlement_error: push_status.entitlement_error,
                 }))
             }
             Request::GetToken => match self.auth.current_token_info() {
@@ -288,6 +291,16 @@ impl IpcHandler for DaemonState {
                     self.config_generation.fetch_add(1, Ordering::Relaxed);
                     // Rebuild catalog + rescan so manual/discovery changes apply.
                     self.discovery_trigger.notify_one();
+                    // The entitlement refresh loop may be sleeping on the old
+                    // interval (or push may have just been enabled). Refresh
+                    // in the background so `reload` stays fast even when the
+                    // relay is unreachable.
+                    let push = self.push.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = push.refresh_entitlement().await {
+                            tracing::warn!("push entitlement refresh after reload failed: {err:#}");
+                        }
+                    });
                     tracing::info!("config reloaded from {}", self.config_path.display());
                     Response::Reload(ReloadResponse {
                         applied: true,
@@ -564,7 +577,8 @@ pub async fn run() -> Result<()> {
                 generation: catalog_generation.clone(),
             }),
         )
-        .with_push(push.clone()),
+        .with_push(push.clone())
+        .with_config_path(config_path.clone()),
     );
 
     // The knob is applied at handler construction (it cannot change during a
@@ -591,6 +605,13 @@ pub async fn run() -> Result<()> {
     print_binding(&endpoint, &token);
 
     let shutdown = Arc::new(Notify::new());
+    let push_refresh = push.clone();
+    let push_shutdown = shutdown.clone();
+    let push_refresh_handle = tokio::spawn(async move {
+        push_refresh
+            .refresh_entitlement_until_shutdown(push_shutdown)
+            .await;
+    });
 
     // Endpoint self-healing: when iroh's relay task wedges (or the relay has
     // been unreachable for a long time), bind a fresh endpoint with the same
@@ -724,6 +745,7 @@ pub async fn run() -> Result<()> {
     ipc_handle.abort();
     discovery_handle.abort();
     watchdog_handle.abort();
+    push_refresh_handle.abort();
     heal_handle.abort();
     let _ = std::fs::remove_file(&socket_cleanup);
     ipc::remove_daemon_json(&daemon_json);

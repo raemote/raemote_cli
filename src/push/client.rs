@@ -80,7 +80,7 @@ pub struct Usage {
 }
 
 /// Plan limits reported by the entitlement service.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanLimits {
     /// Push notifications per UTC day.
     #[serde(default)]
@@ -94,7 +94,7 @@ pub struct PlanLimits {
 }
 
 /// A server's current entitlement snapshot.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entitlement {
     /// Owning account.
     pub account_id: String,

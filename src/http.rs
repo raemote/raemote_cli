@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -169,6 +170,7 @@ pub struct AppState {
     node_id: EndpointId,
     discovery: Option<DiscoveryHandle>,
     push: Option<Arc<PushService>>,
+    config_path: Option<PathBuf>,
 }
 
 impl AppState {
@@ -196,6 +198,7 @@ impl AppState {
             node_id,
             discovery,
             push: None,
+            config_path: None,
         }
     }
 
@@ -203,6 +206,13 @@ impl AppState {
     /// persistent server identity.
     pub fn with_push(mut self, push: Arc<PushService>) -> Self {
         self.push = Some(push);
+        self
+    }
+
+    /// Attach the config path so a paired phone can install its server
+    /// credential over the authenticated iroh channel.
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
         self
     }
 }
@@ -457,6 +467,57 @@ async fn handle(
         });
     }
 
+    if path == "/_hub/push/enroll" {
+        let Some(push) = state.push.clone() else {
+            return Ok(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "push_unavailable",
+                "this daemon was started without the push subsystem",
+                None,
+            ));
+        };
+        if method != Method::POST {
+            return Ok(error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "use POST",
+                None,
+            ));
+        }
+        return Ok(json_response(
+            StatusCode::OK,
+            serde_json::to_value(push.enrollment_proof()).unwrap_or_default(),
+        ));
+    }
+
+    if path == "/_hub/push/credential" {
+        if method != Method::PUT && method != Method::POST {
+            return Ok(error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "use PUT",
+                None,
+            ));
+        }
+        let request =
+            match read_json_body::<crate::push::InstallCredentialRequest>(req, 16 * 1024).await {
+                Ok(request) => request,
+                Err(response) => return Ok(response),
+            };
+        return Ok(match install_push_credential(&state, request).await {
+            Ok(view) => json_response(
+                StatusCode::OK,
+                serde_json::to_value(view).unwrap_or_default(),
+            ),
+            Err(err) => error_response(
+                StatusCode::BAD_REQUEST,
+                "push_credential_invalid",
+                &format!("{err:#}"),
+                None,
+            ),
+        });
+    }
+
     if path == "/_hub/push/test" {
         if method != Method::POST {
             return Ok(error_response(
@@ -654,6 +715,24 @@ fn info(state: &AppState, auth: &AuthState, node: EndpointId) -> Response<ResBod
         let cfg = state.config.read().expect("config poisoned");
         (crate::config::server_name(&cfg), cfg.sshd.enabled)
     };
+    let push = state.push.as_ref().map(|push| {
+        let status = push.status();
+        let (plan, plan_status, limits) = match &status.entitlement {
+            Some(snapshot) => (
+                Some(snapshot.entitlement.plan.clone()),
+                Some(snapshot.entitlement.status.clone()),
+                Some(snapshot.entitlement.limits.clone()),
+            ),
+            None => (None, None, None),
+        };
+        serde_json::json!({
+            "enabled": status.enabled,
+            "registered": push.is_registered(node),
+            "plan": plan,
+            "status": plan_status,
+            "limits": limits,
+        })
+    });
     // `ssh` is retained as a read-only alias for app builds made before the
     // config rename; config keys themselves are `sshd.enabled` / `sshd.port`.
     let sshd_info = serde_json::json!({ "enabled": sshd_enabled });
@@ -665,6 +744,7 @@ fn info(state: &AppState, auth: &AuthState, node: EndpointId) -> Response<ResBod
             "access": scope_json(&auth.scope_for(node)),
             "sshd": sshd_info.clone(),
             "ssh": sshd_info,
+            "push": push,
         }),
     )
 }
@@ -1321,7 +1401,69 @@ fn rewrite_location(value: &str, origin: &Origin) -> String {
     out
 }
 
+/// Install a server-scoped push credential sent by a paired phone.
+///
+/// The caller already passed the ALPN's authorized-device gate. The credential
+/// is persisted with the rest of the config; the relay remains the authority
+/// for whether the token is valid.
+async fn install_push_credential(
+    state: &AppState,
+    request: crate::push::InstallCredentialRequest,
+) -> anyhow::Result<crate::push::InstalledCredentialView> {
+    use anyhow::{Context, bail};
+
+    let Some(path) = state.config_path.as_deref() else {
+        bail!("config path is unavailable in this daemon build");
+    };
+    let server_id = request.server_id.trim().to_string();
+    if uuid::Uuid::parse_str(&server_id).is_err() {
+        bail!("server_id must be a UUID");
+    }
+    let token = request.server_token.trim().to_string();
+    if token.len() < 16 {
+        bail!("server_token is too short");
+    }
+    if token.len() > 512 {
+        bail!("server_token is too long");
+    }
+    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("server_token must not contain whitespace or control characters");
+    }
+    // A credential install from the phone is always a real deployment: never
+    // let it opt into plain HTTP. Local development uses `raemote config set`.
+    let relay_url = crate::push::client::validate_relay_url(&request.relay_url, false)
+        .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+
+    let mut updated = state.config.read().expect("config poisoned").clone();
+    updated.push.enabled = true;
+    updated.push.relay_url = relay_url.clone();
+    updated.push.server_token = token;
+    updated.push.server_id = server_id.clone();
+    updated.push.allow_insecure_loopback = false;
+    crate::config::validate(&updated).context("validate push credential")?;
+    crate::config::save(&updated, path).with_context(|| format!("save {}", path.display()))?;
+    {
+        let mut config = state.config.write().expect("config poisoned");
+        *config = updated;
+    }
+
+    if let Some(push) = &state.push {
+        let push = push.clone();
+        tokio::spawn(async move {
+            if let Err(err) = push.refresh_entitlement().await {
+                tracing::warn!("push entitlement refresh after credential install failed: {err:#}");
+            }
+        });
+    }
+    Ok(crate::push::InstalledCredentialView {
+        enabled: true,
+        server_id,
+        relay_url,
+    })
+}
+
 /// Read a small JSON request body with a hard limit.
+#[allow(clippy::result_large_err)] // the error is the fully built HTTP response
 async fn read_json_body<T: serde::de::DeserializeOwned>(
     req: Request<Incoming>,
     limit: usize,
@@ -1471,6 +1613,67 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             LimiterRegistry::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_paired_phone_can_install_a_server_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = Arc::new(RwLock::new(Config::default()));
+        let state = AppState::new(
+            config.clone(),
+            Arc::new(RwLock::new(Catalog::empty())),
+            test_node_id(),
+        )
+        .with_config_path(path.clone());
+
+        let view = install_push_credential(
+            &state,
+            crate::push::InstallCredentialRequest {
+                server_id: "22222222-2222-4222-8222-222222222222".into(),
+                server_token: "server-token-at-least-16".into(),
+                relay_url: "https://push.example.com/".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(view.enabled);
+        assert_eq!(view.relay_url, "https://push.example.com");
+
+        let saved = crate::config::load(&path).unwrap();
+        assert!(saved.push.enabled);
+        assert_eq!(saved.push.server_id, view.server_id);
+        assert_eq!(saved.push.server_token, "server-token-at-least-16");
+        assert!(!saved.push.allow_insecure_loopback);
+        assert_eq!(
+            config.read().unwrap().push.server_token,
+            "server-token-at-least-16"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_phone_install_rejects_plain_http_and_bad_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let state = AppState::new(
+            Arc::new(RwLock::new(Config::default())),
+            Arc::new(RwLock::new(Catalog::empty())),
+            test_node_id(),
+        )
+        .with_config_path(path);
+        let mut request = crate::push::InstallCredentialRequest {
+            server_id: "22222222-2222-4222-8222-222222222222".into(),
+            server_token: "server-token-at-least-16".into(),
+            relay_url: "http://127.0.0.1:8787".into(),
+        };
+        assert!(
+            install_push_credential(&state, request.clone())
+                .await
+                .is_err()
+        );
+        request.relay_url = "https://push.example.com".into();
+        request.server_token = "short".into();
+        assert!(install_push_credential(&state, request).await.is_err());
     }
 
     #[test]

@@ -204,6 +204,68 @@ If the iOS app's key login is rejected while `raemote ssh` works, check
 password`). The iOS app can offer a key or a password, not both at once, so
 use key-only authentication for passwordless servers.
 
+## Push notifications
+
+Push is **opt-in** and currently supports a paired **iOS** client only. The
+server encrypts the title, body, and tap target with the phone's per-pairing
+AES-256-GCM key before sending anything. The relay sees routing metadata and
+ciphertext, never the notification content; APNs carries the same ciphertext to
+the phone, and the iOS Notification Service Extension decrypts it locally.
+
+1. Start the relay locally (no Apple account needed for the mock path):
+
+   ```sh
+   cargo run -p raemote-push-relay -- \
+     --listen 127.0.0.1:8787 \
+     --database ./dev.sqlite \
+     --mock-apns ./dev-apns.jsonl \
+     --apns-topic top.raemote.connector \
+     --dev-server-node <server-node-id> \
+     --dev-server-token dev-token-at-least-16
+   ```
+
+2. Point `raemoted` at it, then reload:
+
+   ```sh
+   raemote config set push.relay_url http://127.0.0.1:8787
+   raemote config set push.server_token dev-token-at-least-16
+   raemote config set push.server_id 00000000-0000-4000-8000-000000000002
+   raemote config set push.allow_insecure_loopback true
+   raemote config set push.enabled true
+   raemote reload
+   ```
+
+3. Register the phone through the app, then send:
+
+   ```sh
+   raemote notify "<phone-node-id|name>" --title "Build finished" --content "All green"
+   raemote notify "<phone-node-id|name>" --title "Terminal" --content "Session ready" --ssh
+   raemote notify "<phone-node-id|name>" --title "Preview" --content "Open the app" \
+     --app my-app --path /dashboard
+   ```
+
+   `--dry-run` encrypts and validates without contacting the relay. `--id` reuses
+   a message id after a failed attempt so a retry cannot double-send. `--private`
+   hides the preview on the lock screen.
+
+`raemote status` shows the cached plan (`free` or `premium`), the effective
+daily push limit, and the last entitlement-refresh error. The relay remains the
+source of truth and enforces quota on every request; the local cache is only for
+diagnostics. The relay operator/development guide is in
+[`push-relay/README.md`](push-relay/README.md).
+
+In the self-serve iOS flow, the phone does not need to reach the relay directly
+to enroll the server. It asks the paired daemon for a node-possession proof
+(`POST /_hub/push/enroll`), exchanges that proof plus the invisible account
+verifier for a server-scoped token, and installs the token back over iroh
+(`PUT /_hub/push/credential`). The daemon then owns the token in `config.toml`;
+the token is scoped to one account and one node, and cannot purchase, manage the
+account, or issue another server credential.
+
+Push is deliberately separate from SSH and web-app access. Core SSH, app
+tunnelling, and encryption stay free; the paid plan in v1 is only a larger push
+quota and more registered devices/servers.
+
 ## Commands
 
 ```sh
@@ -221,6 +283,7 @@ raemote devices rename <node-id> "Leo's iPhone"
 raemote devices revoke <node-id>      # cut a device off
 raemote devices access <node-id> --ports 3000,8080   # restrict to these apps
 raemote devices access <node-id> --all               # restore full access
+raemote notify <device> --title "Hello" --content "world"  # iOS push (opt-in)
 raemote config set name "Living Room Mac mini"
 raemote doctor                        # health check — start here when something's off
 raemote logs -n 50                    # recent activity (--follow to stream)

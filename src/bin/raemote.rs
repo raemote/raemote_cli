@@ -795,6 +795,35 @@ async fn cmd_status(json: bool) -> Result<()> {
                         ", token missing"
                     }
                 );
+                match &s.push_entitlement {
+                    Some(snapshot) => {
+                        let valid_until = snapshot
+                            .entitlement
+                            .valid_until
+                            .map(|end| format!(", valid until {end}"))
+                            .unwrap_or_default();
+                        println!(
+                            "push plan  : {} / {}{} (up to {}/day)",
+                            snapshot.entitlement.plan,
+                            snapshot.entitlement.status,
+                            valid_until,
+                            snapshot.entitlement.limits.push_per_day
+                        );
+                    }
+                    None => {
+                        println!(
+                            "push plan  : unknown (waiting for the entitlement refresh{})",
+                            if s.push_server_id.is_empty() {
+                                "; push.server_id is unset"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                }
+                if let Some(error) = &s.push_entitlement_error {
+                    println!("push plan  : refresh failed: {error}");
+                }
                 if let Some(error) = &s.push_last_error {
                     println!("push error : {error}");
                 }
@@ -1626,6 +1655,11 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
                         "install the server token from the Raemote app, or set it locally",
                     ),
                 );
+            } else if s.push_server_id.is_empty() {
+                checks.push(Check::fail("push", "push.server_id is unset").with_hint(
+                    "install the server credential from the Raemote app, or set \
+                         `push.server_id` and `push.server_token` together",
+                ));
             } else if s.push_registered_count == 0 {
                 checks.push(
                     Check::warn("push", "enabled but no device has registered")
@@ -1639,6 +1673,26 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
                         s.push_relay_url, s.push_registered_count
                     ),
                 ));
+            }
+            match &s.push_entitlement {
+                Some(snapshot) => checks.push(Check::ok(
+                    "push plan",
+                    format!(
+                        "{} / {}, {} notifications/day (checked {}s ago)",
+                        snapshot.entitlement.plan,
+                        snapshot.entitlement.status,
+                        snapshot.entitlement.limits.push_per_day,
+                        unix_now().saturating_sub(snapshot.fetched_at)
+                    ),
+                )),
+                None if s.push_entitlement_error.is_some() => checks.push(Check::warn(
+                    "push plan",
+                    s.push_entitlement_error.clone().unwrap_or_default(),
+                )),
+                None => checks.push(Check::warn(
+                    "push plan",
+                    "no entitlement snapshot yet".to_string(),
+                )),
             }
             if let Some(error) = &s.push_last_error {
                 checks.push(Check::warn("push relay", error));

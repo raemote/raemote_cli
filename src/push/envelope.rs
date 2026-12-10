@@ -175,11 +175,11 @@ pub fn is_lower_hex(value: &str) -> bool {
 
 /// Decode strict lowercase hexadecimal.
 pub fn decode_lower_hex(value: &str) -> Result<Vec<u8>> {
-    if !is_lower_hex(value) || value.len() % 2 != 0 {
+    if !is_lower_hex(value) || !value.len().is_multiple_of(2) {
         bail!("invalid lowercase hex value");
     }
     let mut out = Vec::with_capacity(value.len() / 2);
-    for pair in value.as_bytes().chunks_exact(2) {
+    for pair in value.as_bytes().as_chunks::<2>().0 {
         let hi = (pair[0] as char)
             .to_digit(16)
             .context("invalid hex digit")? as u8;
