@@ -69,11 +69,11 @@ pub fn is_lower_hex(value: &str) -> bool {
 
 /// Strict lowercase-hex decoding.
 pub fn decode_lower_hex(value: &str) -> Result<Vec<u8>> {
-    if !is_lower_hex(value) || value.len() % 2 != 0 {
+    if !is_lower_hex(value) || !value.len().is_multiple_of(2) {
         bail!("invalid lowercase hex");
     }
     let mut out = Vec::with_capacity(value.len() / 2);
-    for pair in value.as_bytes().chunks_exact(2) {
+    for pair in value.as_bytes().as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16).unwrap() as u8;
         let lo = (pair[1] as char).to_digit(16).unwrap() as u8;
         out.push((hi << 4) | lo);
@@ -119,7 +119,7 @@ pub fn enrollment_canonical(node: &str, timestamp: u64, nonce: &str) -> String {
 /// Validate an APNs token (hex, opaque length).
 pub fn normalize_apns_token(value: &str) -> Result<String> {
     let value = value.trim();
-    if value.len() < 2 || value.len() > 400 || value.len() % 2 != 0 {
+    if value.len() < 2 || value.len() > 400 || !value.len().is_multiple_of(2) {
         bail!("APNs token must be hex and at most 200 bytes");
     }
     if !value.bytes().all(|b| b.is_ascii_hexdigit()) {

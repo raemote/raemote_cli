@@ -220,6 +220,12 @@ impl Database {
                 expires_at INTEGER NOT NULL,
                 PRIMARY KEY(server_id, nonce)
             )",
+            "CREATE TABLE IF NOT EXISTS enrollment_nonces (
+                account_id TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY(account_id, nonce)
+            )",
             "CREATE TABLE IF NOT EXISTS idempotency (
                 server_id TEXT NOT NULL,
                 id TEXT NOT NULL,

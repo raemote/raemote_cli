@@ -171,6 +171,27 @@ pub async fn authenticate_account(
     account_id: &str,
     headers: &HeaderMap,
 ) -> Result<Account, ApiError> {
+    authenticate_account_inner(db, account_id, headers, false).await
+}
+
+/// Authenticate an account-level request even when the account is suspended.
+///
+/// Account deletion must remain available to a suspended user; every grant or
+/// credential route uses [`authenticate_account`] instead.
+pub async fn authenticate_account_allow_suspended(
+    db: &Database,
+    account_id: &str,
+    headers: &HeaderMap,
+) -> Result<Account, ApiError> {
+    authenticate_account_inner(db, account_id, headers, true).await
+}
+
+async fn authenticate_account_inner(
+    db: &Database,
+    account_id: &str,
+    headers: &HeaderMap,
+    allow_suspended: bool,
+) -> Result<Account, ApiError> {
     let verifier = bearer(headers)?;
     let verifier_hash = hash_verifier(&verifier)?;
     let account: Option<Account> = sqlx::query_as(
@@ -192,7 +213,7 @@ pub async fn authenticate_account(
     {
         return Err(ApiError::unauthenticated("invalid account verifier"));
     }
-    if account.suspended != 0 {
+    if !allow_suspended && account.suspended != 0 {
         return Err(ApiError::forbidden(
             "account_suspended",
             "this account is suspended",

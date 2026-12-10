@@ -59,10 +59,10 @@ pub async fn run(db: &Database, command: AdminCommand) -> Result<()> {
                 if existing_account != account_id {
                     bail!("node is already enrolled under a different account");
                 }
-                if let Some(requested) = &server_id {
-                    if requested != &existing_id {
-                        bail!("node is already enrolled with server id {existing_id}");
-                    }
+                if let Some(requested) = &server_id
+                    && requested != &existing_id
+                {
+                    bail!("node is already enrolled with server id {existing_id}");
                 }
                 (existing_id, true)
             } else {
@@ -279,6 +279,10 @@ pub async fn delete_account(db: &Database, account_id: &str) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM nonces WHERE server_id IN (SELECT server_id FROM servers WHERE account_id = ?)")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM enrollment_nonces WHERE account_id = ?")
         .bind(account_id)
         .execute(&mut *tx)
         .await?;

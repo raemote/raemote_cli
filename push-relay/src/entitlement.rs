@@ -35,7 +35,7 @@ const MAX_JWS_BYTES: usize = 256 * 1024;
 /// One verified App Store transaction or notification.
 #[derive(Debug, Clone, Deserialize)]
 pub struct VerifiedTransaction {
-    /// App Store notification UUID, used for idempotency.
+    /// App Store notification UUID, or a synthetic id for a direct purchase.
     pub notification_uuid: String,
     /// Notification type (`SUBSCRIBED`, `DID_RENEW`, `REFUND`, ...).
     pub notification_type: String,
@@ -65,6 +65,20 @@ pub trait AppleNotificationVerifier: Send + Sync {
     /// Implementations MUST reject an unsigned/unknown root, a mismatched
     /// bundle id, an unknown product, and sandbox transactions in production.
     async fn verify(&self, signed_payload: &str) -> Result<VerifiedTransaction, ApiError>;
+
+    /// Verify a StoreKit 2 `jwsRepresentation` for a direct purchase/restore.
+    ///
+    /// The default is fail-closed so an implementation cannot accidentally
+    /// grant entitlements from an unverified client payload.
+    async fn verify_purchase(
+        &self,
+        _signed_transaction: &str,
+    ) -> Result<VerifiedTransaction, ApiError> {
+        Err(ApiError::unavailable(
+            "apple_purchase_verification_unconfigured",
+            "App Store purchase verification is not configured on this relay",
+        ))
+    }
 }
 
 /// Production verifier for App Store Server Notifications V2.
@@ -130,7 +144,11 @@ impl ConfiguredAppleVerifier {
             .data
             .ok_or_else(|| reject("App Store notification has no data"))?;
 
-        if !self.bundle_ids.iter().any(|allowed| allowed == &data.bundle_id) {
+        if !self
+            .bundle_ids
+            .iter()
+            .any(|allowed| allowed == &data.bundle_id)
+        {
             return Err(reject("App Store notification has an unknown bundle id"));
         }
         let expected_environment = match self.environment {
@@ -143,18 +161,19 @@ impl ConfiguredAppleVerifier {
             ));
         }
 
-        let transaction: TransactionPayload = self.decode_signed_json(&data.signed_transaction_info)?;
+        let transaction: TransactionPayload =
+            self.decode_signed_json(&data.signed_transaction_info)?;
         if transaction.bundle_id != data.bundle_id {
-            return Err(reject("transaction bundle id does not match its notification"));
+            return Err(reject(
+                "transaction bundle id does not match its notification",
+            ));
         }
         if transaction
             .environment
             .as_deref()
             .is_some_and(|value| value != expected_environment)
         {
-            return Err(reject(
-                "transaction environment does not match this relay",
-            ));
+            return Err(reject("transaction environment does not match this relay"));
         }
         if !self
             .product_ids
@@ -164,7 +183,10 @@ impl ConfiguredAppleVerifier {
             return Err(reject("transaction has an unknown product id"));
         }
         validate_identifier("transactionId", &transaction.transaction_id)?;
-        validate_identifier("originalTransactionId", &transaction.original_transaction_id)?;
+        validate_identifier(
+            "originalTransactionId",
+            &transaction.original_transaction_id,
+        )?;
 
         let transaction_account = transaction
             .app_account_token
@@ -205,6 +227,83 @@ impl ConfiguredAppleVerifier {
             product_id: transaction.product_id,
             expires_date_ms: transaction.expires_date,
             revocation_date_ms: transaction.revocation_date,
+        })
+    }
+
+    fn verify_purchase_transaction(
+        &self,
+        signed_transaction: &str,
+    ) -> Result<VerifiedTransaction, ApiError> {
+        let transaction: TransactionPayload = self.decode_signed_json(signed_transaction)?;
+        if !self
+            .bundle_ids
+            .iter()
+            .any(|allowed| allowed == &transaction.bundle_id)
+        {
+            return Err(reject("purchase has an unknown bundle id"));
+        }
+        let expected_environment = match self.environment {
+            Environment::Development => "Sandbox",
+            Environment::Production => "Production",
+        };
+        if transaction
+            .environment
+            .as_deref()
+            .is_some_and(|value| value != expected_environment)
+        {
+            return Err(reject("purchase environment does not match this relay"));
+        }
+        if !self
+            .product_ids
+            .iter()
+            .any(|allowed| allowed == &transaction.product_id)
+        {
+            return Err(reject("purchase has an unknown product id"));
+        }
+        if transaction
+            .r#type
+            .as_deref()
+            .is_some_and(|value| value != "Auto-Renewable Subscription")
+        {
+            return Err(reject("purchase is not an auto-renewable subscription"));
+        }
+        if transaction
+            .in_app_ownership_type
+            .as_deref()
+            .is_some_and(|value| value == "FAMILY_SHARED")
+        {
+            return Err(reject("Family Sharing purchases are not supported"));
+        }
+        if transaction.revocation_date.is_some() {
+            return Err(reject("purchase has been revoked"));
+        }
+        let expires = transaction
+            .expires_date
+            .ok_or_else(|| reject("purchase has no expiry"))?;
+        if expires <= (crate::db::now_unix() as i64) * 1000 {
+            return Err(reject("purchase has already expired"));
+        }
+        validate_identifier("transactionId", &transaction.transaction_id)?;
+        validate_identifier(
+            "originalTransactionId",
+            &transaction.original_transaction_id,
+        )?;
+        let account_id = transaction
+            .app_account_token
+            .as_deref()
+            .ok_or_else(|| reject("purchase has no appAccountToken"))
+            .and_then(|value| normalize_uuid(value, "appAccountToken"))?;
+        Ok(VerifiedTransaction {
+            notification_uuid: format!("purchase-{}", transaction.transaction_id),
+            notification_type: "SUBSCRIBED".into(),
+            subtype: None,
+            environment: expected_environment.into(),
+            original_transaction_id: transaction.original_transaction_id,
+            transaction_id: transaction.transaction_id,
+            account_id,
+            product_id: transaction.product_id,
+            expires_date_ms: Some(expires),
+            revocation_date_ms: None,
         })
     }
 
@@ -267,14 +366,14 @@ impl ConfiguredAppleVerifier {
     ) -> Result<(), ApiError> {
         let root = parse_certificate(&self.root_der)
             .map_err(|_| reject("configured Apple trust root is invalid"))?;
-        let leaf = parse_certificate(&chain[0])
-            .map_err(|_| reject("JWS leaf certificate is invalid"))?;
+        let leaf =
+            parse_certificate(&chain[0]).map_err(|_| reject("JWS leaf certificate is invalid"))?;
         let intermediate = parse_certificate(&chain[1])
             .map_err(|_| reject("JWS intermediate certificate is invalid"))?;
-        if let Some(extra) = chain.get(2) {
-            if extra.as_slice() != self.root_der.as_slice() {
-                return Err(reject("JWS chain does not end at the pinned Apple root"));
-            }
+        if let Some(extra) = chain.get(2)
+            && extra.as_slice() != self.root_der.as_slice()
+        {
+            return Err(reject("JWS chain does not end at the pinned Apple root"));
         }
 
         if !root.validity().is_valid()
@@ -283,10 +382,10 @@ impl ConfiguredAppleVerifier {
         {
             return Err(reject("JWS certificate chain is expired or not yet valid"));
         }
-        if leaf.issuer() != intermediate.subject()
-            || intermediate.issuer() != root.subject()
-        {
-            return Err(reject("JWS certificate chain does not link to the pinned root"));
+        if leaf.issuer() != intermediate.subject() || intermediate.issuer() != root.subject() {
+            return Err(reject(
+                "JWS certificate chain does not link to the pinned root",
+            ));
         }
         if !certificate_is_ca(&intermediate) {
             return Err(reject("JWS intermediate is not a CA certificate"));
@@ -302,8 +401,9 @@ impl ConfiguredAppleVerifier {
         leaf.verify_signature(Some(intermediate.public_key()))
             .map_err(|_| reject("JWS leaf is not signed by its intermediate"))?;
 
-        let verifying_key = VerifyingKey::from_sec1_bytes(&leaf.public_key().subject_public_key.data)
-            .map_err(|_| reject("JWS leaf key is not a P-256 key"))?;
+        let verifying_key =
+            VerifyingKey::from_sec1_bytes(&leaf.public_key().subject_public_key.data)
+                .map_err(|_| reject("JWS leaf key is not a P-256 key"))?;
         let signature = P256Signature::from_slice(signature)
             .map_err(|_| reject("JWS signature is malformed"))?;
         verifying_key
@@ -335,8 +435,8 @@ fn normalize_allowlist(kind: &str, values: Vec<String>) -> Result<Vec<String>> {
 }
 
 fn parse_certificate(der: &[u8]) -> Result<X509Certificate<'_>> {
-    let (rest, certificate) = parse_x509_certificate(der)
-        .map_err(|_| anyhow::anyhow!("invalid X.509 certificate"))?;
+    let (rest, certificate) =
+        parse_x509_certificate(der).map_err(|_| anyhow::anyhow!("invalid X.509 certificate"))?;
     if !rest.is_empty() {
         bail!("trailing data after X.509 certificate");
     }
@@ -365,8 +465,8 @@ fn decode_segment(value: &str) -> Result<Vec<u8>, ApiError> {
 }
 
 fn normalize_uuid(value: &str, field: &str) -> Result<String, ApiError> {
-    let parsed = uuid::Uuid::parse_str(value)
-        .map_err(|_| reject(format!("{field} is not a UUID")))?;
+    let parsed =
+        uuid::Uuid::parse_str(value).map_err(|_| reject(format!("{field} is not a UUID")))?;
     if parsed.is_nil() {
         return Err(reject(format!("{field} must not be the nil UUID")));
     }
@@ -394,6 +494,13 @@ fn reject(message: impl std::fmt::Display) -> ApiError {
 impl AppleNotificationVerifier for ConfiguredAppleVerifier {
     async fn verify(&self, signed_payload: &str) -> Result<VerifiedTransaction, ApiError> {
         self.verify_notification(signed_payload)
+    }
+
+    async fn verify_purchase(
+        &self,
+        signed_transaction: &str,
+    ) -> Result<VerifiedTransaction, ApiError> {
+        self.verify_purchase_transaction(signed_transaction)
     }
 }
 
@@ -436,6 +543,10 @@ struct TransactionPayload {
     revocation_date: Option<i64>,
     app_account_token: Option<String>,
     environment: Option<String>,
+    #[serde(default)]
+    r#type: Option<String>,
+    #[serde(default)]
+    in_app_ownership_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -469,9 +580,14 @@ pub struct MockAppleVerifier {
 #[async_trait]
 impl AppleNotificationVerifier for MockAppleVerifier {
     async fn verify(&self, _signed_payload: &str) -> Result<VerifiedTransaction, ApiError> {
-        self.result
-            .clone()
-            .map_err(|message| ApiError::invalid(message))
+        self.result.clone().map_err(ApiError::invalid)
+    }
+
+    async fn verify_purchase(
+        &self,
+        _signed_transaction: &str,
+    ) -> Result<VerifiedTransaction, ApiError> {
+        self.result.clone().map_err(ApiError::invalid)
     }
 }
 
@@ -524,7 +640,9 @@ mod tests {
                     .push(custom_extension(APP_STORE_LEAF_OID));
             }
             let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-            let leaf_cert = leaf_params.signed_by(&leaf_key, &intermediate_issuer).unwrap();
+            let leaf_cert = leaf_params
+                .signed_by(&leaf_key, &intermediate_issuer)
+                .unwrap();
             let signing_key = SigningKey::from_pkcs8_der(&leaf_key.serialize_der()).unwrap();
 
             Self {
@@ -562,10 +680,7 @@ mod tests {
             let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
             let signed = format!("{header}.{payload}");
             let signature: P256Signature = self.signing_key.sign(signed.as_bytes());
-            format!(
-                "{signed}.{}",
-                URL_SAFE_NO_PAD.encode(signature.to_bytes())
-            )
+            format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
         }
 
         fn notification(&self, environment: &str, product_id: &str) -> String {
@@ -627,6 +742,54 @@ mod tests {
         assert_eq!(verified.original_transaction_id, "1000000000000000");
         assert_eq!(verified.environment, "Sandbox");
         assert_eq!(verified.expires_date_ms, Some(1_800_000_000_000));
+    }
+
+    #[tokio::test]
+    async fn verifies_a_direct_storekit_purchase_jws() {
+        let fixture = Fixture::new(true);
+        let expires = (crate::db::now_unix() as i64 + 3600) * 1000;
+        let signed = fixture.sign_jws(&json!({
+            "transactionId": "1000000000000001",
+            "originalTransactionId": "1000000000000000",
+            "bundleId": BUNDLE_ID,
+            "productId": PRODUCT_ID,
+            "expiresDate": expires,
+            "appAccountToken": ACCOUNT_ID,
+            "environment": "Sandbox",
+            "type": "Auto-Renewable Subscription",
+            "inAppOwnershipType": "PURCHASED",
+        }));
+        let verified = fixture
+            .verifier(Environment::Development)
+            .verify_purchase(&signed)
+            .await
+            .unwrap();
+        assert_eq!(verified.notification_type, "SUBSCRIBED");
+        assert_eq!(verified.account_id, ACCOUNT_ID);
+        assert_eq!(verified.expires_date_ms, Some(expires));
+    }
+
+    #[tokio::test]
+    async fn rejects_a_family_shared_purchase() {
+        let fixture = Fixture::new(true);
+        let signed = fixture.sign_jws(&json!({
+            "transactionId": "1000000000000001",
+            "originalTransactionId": "1000000000000000",
+            "bundleId": BUNDLE_ID,
+            "productId": PRODUCT_ID,
+            "expiresDate": (crate::db::now_unix() as i64 + 3600) * 1000,
+            "appAccountToken": ACCOUNT_ID,
+            "environment": "Sandbox",
+            "type": "Auto-Renewable Subscription",
+            "inAppOwnershipType": "FAMILY_SHARED",
+        }));
+        assert!(
+            fixture
+                .verifier(Environment::Development)
+                .verify_purchase(&signed)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -8,20 +8,27 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq as _;
 
 use crate::apns::{ApnsFailure, ApnsSender, ApnsTarget, Environment};
-use crate::auth::authenticate_signed;
+use crate::auth::{
+    authenticate_account, authenticate_account_allow_suspended, authenticate_signed, hash_verifier,
+};
 use crate::crypto::MasterKey;
 use crate::db::{Account, Database, Device, EffectivePlan, next_midnight, now_unix, utc_day};
 use crate::entitlement::AppleNotificationVerifier;
 use crate::error::ApiError;
 use crate::protocol::{
-    MAX_APNS_PAYLOAD_BYTES, MAX_BODY_BYTES, PushBody, apns_payload, namespaced_collapse,
-    normalize_apns_token, sha256_hex, validate_push_body, validate_topic, validate_uuid,
+    MAX_APNS_PAYLOAD_BYTES, MAX_BODY_BYTES, PushBody, apns_payload, b64_decode, decode_lower_hex,
+    enrollment_canonical, namespaced_collapse, normalize_apns_token, sha256_hex,
+    validate_push_body, validate_topic, validate_uuid,
 };
 
 const APPLE_BODY_BYTES: usize = 256 * 1024;
@@ -65,6 +72,13 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/accounts", post(create_account))
+        .route("/v1/accounts/{account_id}/purchase", post(verify_purchase))
+        .route(
+            "/v1/accounts/{account_id}/servers/{node}/credential",
+            post(issue_server_credential),
+        )
+        .route("/v1/accounts/{account_id}", delete(delete_account))
         .route("/v1/servers", post(server_enrollment_disabled))
         .route("/v1/devices", post(register_device))
         .route(
@@ -102,6 +116,357 @@ async fn server_enrollment_disabled() -> ApiError {
         "server_enrollment_admin_only",
         "public server enrollment is disabled in v1",
     )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateAccountBody {
+    account_id: String,
+    /// SHA-256-derived verifier for the on-device account master key.
+    /// Base64url, exactly 32 decoded bytes.
+    verifier: String,
+}
+
+/// Create the invisible Raemote account used to group purchases and servers.
+///
+/// The device keeps the account master key in its Keychain and sends only this
+/// 32-byte verifier. The relay stores `SHA-256(verifier)`, never the verifier
+/// itself. Repeating the call with the same pair is idempotent; a different
+/// verifier for an existing account is rejected instead of taking it over.
+async fn create_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    require_json(&headers)?;
+    require_body_size(&body, MAX_BODY_BYTES)?;
+    let request: CreateAccountBody = parse_json(&body)?;
+    validate_uuid(&request.account_id)?;
+    let verifier_hash = hash_verifier(&request.verifier)?;
+    let now = now_unix();
+    let inserted = sqlx::query(
+        "INSERT INTO accounts
+            (id, verifier_hash, plan, status, valid_until, suspended, created_at)
+         VALUES (?, ?, 'free', 'active', NULL, 0, ?)
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(&request.account_id)
+    .bind(&verifier_hash)
+    .bind(now as i64)
+    .execute(state.db.pool())
+    .await?;
+
+    let created = inserted.rows_affected() != 0;
+    if !created {
+        let existing: (String,) = sqlx::query_as("SELECT verifier_hash FROM accounts WHERE id = ?")
+            .bind(&request.account_id)
+            .fetch_one(state.db.pool())
+            .await?;
+        if existing
+            .0
+            .as_bytes()
+            .ct_eq(verifier_hash.as_bytes())
+            .unwrap_u8()
+            != 1
+        {
+            return Err(ApiError::conflict(
+                "account_exists",
+                "that Raemote account id is already registered with a different verifier",
+            ));
+        }
+    }
+
+    let account: Account = sqlx::query_as(
+        "SELECT id, verifier_hash, plan, status, valid_until, suspended
+         FROM accounts WHERE id = ?",
+    )
+    .bind(&request.account_id)
+    .fetch_one(state.db.pool())
+    .await?;
+    let effective = account.effective(now);
+    Ok(Json(json!({
+        "ok": true,
+        "account_id": account.id,
+        "created": created,
+        "plan": effective.plan,
+        "status": effective.status,
+        "valid_until": effective.valid_until,
+        "limits": effective.limits,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PurchaseBody {
+    /// StoreKit 2 `Transaction.jwsRepresentation`.
+    #[serde(alias = "jwsRepresentation", alias = "signedPayload")]
+    signed_transaction: String,
+}
+
+/// Verify a StoreKit 2 purchase JWS and apply it to the authenticated account.
+///
+/// This is the self-serve restore/purchase path. The JWS certificate chain,
+/// bundle id, product id, environment, expiry, revocation, appAccountToken and
+/// the one-account-per-originalTransactionId rule are enforced by the same
+/// verifier used for App Store Server Notifications.
+async fn verify_purchase(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    require_json(&headers)?;
+    require_body_size(&body, MAX_BODY_BYTES)?;
+    validate_uuid(&account_id)?;
+    let account = authenticate_account(&state.db, &account_id, &headers).await?;
+    let request: PurchaseBody = parse_json(&body)?;
+    let purchase = state
+        .apple
+        .verify_purchase(&request.signed_transaction)
+        .await?;
+    if purchase.account_id != account.id {
+        return Err(ApiError::forbidden(
+            "account_mismatch",
+            "the purchase appAccountToken does not match this Raemote account",
+        ));
+    }
+    if apply_apple_event(&state.db, &purchase).await? {
+        return Err(ApiError::conflict(
+            "subscription_linked",
+            "this App Store subscription is already linked to a different Raemote account",
+        ));
+    }
+    let now = now_unix();
+    let updated: Account = sqlx::query_as(
+        "SELECT id, verifier_hash, plan, status, valid_until, suspended
+         FROM accounts WHERE id = ?",
+    )
+    .bind(&account.id)
+    .fetch_one(state.db.pool())
+    .await?;
+    let effective = updated.effective(now);
+    tracing::info!(
+        account_id = %updated.id,
+        transaction_id = %purchase.transaction_id,
+        product_id = %purchase.product_id,
+        "verified StoreKit purchase"
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "account_id": updated.id,
+        "transaction_id": purchase.transaction_id,
+        "original_transaction_id": purchase.original_transaction_id,
+        "product_id": purchase.product_id,
+        "plan": effective.plan,
+        "status": effective.status,
+        "valid_until": effective.valid_until,
+        "limits": effective.limits,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct CredentialBody {
+    /// Rotate an existing node's token. Required when the node is already
+    /// enrolled for this account, because the plaintext token is shown only
+    /// once and the relay stores only its hash.
+    rotate: bool,
+    /// Unix seconds when this server signed the enrollment proof.
+    timestamp: Option<u64>,
+    /// 16 random bytes as base64url without padding.
+    nonce: Option<String>,
+    /// Ed25519 signature by the iroh node key.
+    signature: Option<String>,
+}
+
+/// Verify the node-signed enrollment proof before issuing or rotating a
+/// server credential.
+///
+/// The account verifier alone is not enough: it proves who is asking, not that
+/// the caller controls the server node. Without this check anyone who learns a
+/// public node id could pre-enroll (squat) someone else's server and block the
+/// real owner.
+async fn verify_enrollment_proof(
+    db: &Database,
+    account_id: &str,
+    node: &str,
+    request: &CredentialBody,
+) -> Result<(), ApiError> {
+    let timestamp = request
+        .timestamp
+        .ok_or_else(|| ApiError::invalid("enrollment timestamp is required"))?;
+    let now = now_unix();
+    if timestamp.abs_diff(now) > 60 {
+        return Err(ApiError::invalid(
+            "enrollment timestamp is outside the allowed window",
+        ));
+    }
+    let nonce = request
+        .nonce
+        .as_deref()
+        .ok_or_else(|| ApiError::invalid("enrollment nonce is required"))?;
+    let nonce_len = b64_decode(nonce)
+        .map_err(|_| ApiError::invalid("enrollment nonce must be base64url"))?
+        .len();
+    if nonce_len != 16 {
+        return Err(ApiError::invalid("enrollment nonce must be 16 bytes"));
+    }
+    let signature = request
+        .signature
+        .as_deref()
+        .ok_or_else(|| ApiError::invalid("enrollment signature is required"))?;
+    let signature = b64_decode(signature)
+        .ok()
+        .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok())
+        .ok_or_else(|| ApiError::invalid("enrollment signature must be 64 bytes"))?;
+    let public = decode_lower_hex(node)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
+        .ok_or_else(|| ApiError::invalid("node is not a valid Ed25519 public key"))?;
+    let canonical = enrollment_canonical(node, timestamp, nonce);
+    public
+        .verify_strict(canonical.as_bytes(), &Signature::from_bytes(&signature))
+        .map_err(|_| ApiError::invalid("enrollment signature is invalid"))?;
+
+    sqlx::query("DELETE FROM enrollment_nonces WHERE expires_at < ?")
+        .bind(now as i64)
+        .execute(db.pool())
+        .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO enrollment_nonces (account_id, nonce, expires_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(account_id, nonce) DO NOTHING",
+    )
+    .bind(account_id)
+    .bind(nonce)
+    .bind((now + 300) as i64)
+    .execute(db.pool())
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(ApiError::conflict(
+            "replayed_nonce",
+            "this enrollment proof has already been used",
+        ));
+    }
+    Ok(())
+}
+
+/// Issue a server-scoped credential bound to one account and iroh node.
+///
+/// `POST /v1/servers` stays disabled; this authenticated route is the
+/// self-serve equivalent used by the iOS app after pairing.
+async fn issue_server_credential(
+    State(state): State<AppState>,
+    Path((account_id, node)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    if !body.is_empty() {
+        require_json(&headers)?;
+        require_body_size(&body, MAX_BODY_BYTES)?;
+    }
+    validate_uuid(&account_id)?;
+    let node = crate::admin::normalize_node(&node)?;
+    let account = authenticate_account(&state.db, &account_id, &headers).await?;
+    let request: CredentialBody = if body.is_empty() {
+        CredentialBody::default()
+    } else {
+        parse_json(&body)?
+    };
+    verify_enrollment_proof(&state.db, &account.id, &node, &request).await?;
+    let effective = account.effective(now_unix());
+    let existing: Option<(String, String, i64)> =
+        sqlx::query_as("SELECT server_id, account_id, revoked FROM servers WHERE node = ?")
+            .bind(&node)
+            .fetch_optional(state.db.pool())
+            .await?;
+
+    let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let token_hash = crate::auth::hash_token(&token);
+    if let Some((server_id, owner_id, _revoked)) = existing {
+        if owner_id != account.id {
+            return Err(ApiError::conflict(
+                "node_already_enrolled",
+                "this server node is enrolled under a different Raemote account",
+            ));
+        }
+        if !request.rotate {
+            return Err(ApiError::conflict(
+                "server_already_enrolled",
+                "this server already has a credential; set rotate=true to replace it",
+            ));
+        }
+        sqlx::query("UPDATE servers SET token_hash = ?, revoked = 0 WHERE server_id = ?")
+            .bind(&token_hash)
+            .bind(&server_id)
+            .execute(state.db.pool())
+            .await?;
+        tracing::info!(account_id = %account.id, server_id = %server_id, "rotated server credential");
+        return Ok(Json(json!({
+            "ok": true,
+            "account_id": account.id,
+            "server_id": server_id,
+            "node": node,
+            "server_token": token,
+            "rotated": true,
+        })));
+    }
+
+    let (active_servers,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM servers WHERE account_id = ? AND revoked = 0")
+            .bind(&account.id)
+            .fetch_one(state.db.pool())
+            .await?;
+    if active_servers.max(0) as u64 >= effective.limits.servers {
+        return Err(ApiError::forbidden(
+            "server_limit_reached",
+            "this account has reached its server limit",
+        ));
+    }
+    let server_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO servers (server_id, account_id, node, token_hash, created_at, revoked)
+         VALUES (?, ?, ?, ?, ?, 0)",
+    )
+    .bind(&server_id)
+    .bind(&account.id)
+    .bind(&node)
+    .bind(&token_hash)
+    .bind(now_unix() as i64)
+    .execute(state.db.pool())
+    .await?;
+    tracing::info!(account_id = %account.id, server_id = %server_id, "issued server credential");
+    Ok(Json(json!({
+        "ok": true,
+        "account_id": account.id,
+        "server_id": server_id,
+        "node": node,
+        "server_token": token,
+        "rotated": false,
+    })))
+}
+
+/// Delete the invisible Raemote account and all relay-side state.
+///
+/// This deliberately does not cancel the Apple subscription; the iOS UI links
+/// the user to Manage Subscriptions. It also works while an account is
+/// suspended, so abuse enforcement cannot block a privacy request.
+async fn delete_account(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    validate_uuid(&account_id)?;
+    let account = authenticate_account_allow_suspended(&state.db, &account_id, &headers).await?;
+    crate::admin::delete_account(&state.db, &account.id).await?;
+    tracing::info!(account_id = %account.id, "deleted Raemote account");
+    Ok(Json(json!({
+        "ok": true,
+        "account_id": account.id,
+        "deleted": true,
+        "subscription_cancelled": false,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -559,13 +924,27 @@ async fn apple_notification(
     )
     .bind(&verified.notification_uuid)
     .bind(now_unix() as i64)
-    .bind(&request.signed_payload)
+    // Keep only the idempotency UUID. The signed payload contains the
+    // appAccountToken and transaction identifiers; retaining it would make
+    // account deletion incomplete and widen the privacy blast radius.
+    .bind("")
     .execute(state.db.pool())
     .await?;
     if inserted.rows_affected() == 0 {
         return Ok(Json(json!({ "ok": true, "duplicate": true })));
     }
-    let ignored = apply_apple_event(&state.db, &verified).await?;
+    let ignored = match apply_apple_event(&state.db, &verified).await {
+        Ok(ignored) => ignored,
+        Err(err) => {
+            // The event is not applied, so do not leave the UUID behind:
+            // Apple's retry must be allowed to process it again.
+            let _ = sqlx::query("DELETE FROM apple_notifications WHERE notification_uuid = ?")
+                .bind(&verified.notification_uuid)
+                .execute(state.db.pool())
+                .await;
+            return Err(err);
+        }
+    };
     Ok(Json(json!({ "ok": true, "ignored": ignored })))
 }
 
@@ -573,12 +952,11 @@ async fn apply_apple_event(
     db: &Database,
     event: &crate::entitlement::VerifiedTransaction,
 ) -> Result<bool, ApiError> {
-    let owned_by: Option<(String,)> = sqlx::query_as(
-        "SELECT account_id FROM transactions WHERE original_transaction_id = ?",
-    )
-    .bind(&event.original_transaction_id)
-    .fetch_optional(db.pool())
-    .await?;
+    let owned_by: Option<(String,)> =
+        sqlx::query_as("SELECT account_id FROM transactions WHERE original_transaction_id = ?")
+            .bind(&event.original_transaction_id)
+            .fetch_optional(db.pool())
+            .await?;
     if let Some((existing_account,)) = owned_by
         && existing_account != event.account_id
     {
@@ -913,10 +1291,9 @@ mod tests {
     use super::*;
     use crate::apns::MockApns;
     use crate::db::Database;
-    use crate::entitlement::UnconfiguredAppleVerifier;
+    use crate::entitlement::{MockAppleVerifier, UnconfiguredAppleVerifier};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ed25519_dalek::{Signer as _, SigningKey};
     use http_body_util::BodyExt as _;
@@ -1007,6 +1384,20 @@ mod tests {
     async fn json_body(response: axum::response::Response) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    fn enrollment_body() -> Value {
+        let node = edge_node();
+        let timestamp = now_unix();
+        let nonce = URL_SAFE_NO_PAD.encode([11u8; 16]);
+        let canonical = crate::protocol::enrollment_canonical(&node, timestamp, &nonce);
+        let signature = SigningKey::from_bytes(&SEED).sign(canonical.as_bytes());
+        json!({
+            "rotate": false,
+            "timestamp": timestamp,
+            "nonce": nonce,
+            "signature": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        })
     }
 
     #[tokio::test]
@@ -1190,6 +1581,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_purchase_and_server_credential_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("apns.jsonl");
+        let db = Database::open(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        let account_id = "44444444-4444-4444-8444-444444444444";
+        let expires = ((now_unix() + 3600) * 1000) as i64;
+        let state = AppState::new(
+            db,
+            Arc::new(MockApns::new(sink, 200, None)),
+            MasterKey::from_hex(&"22".repeat(32)).unwrap(),
+            vec!["top.raemote.connector".into()],
+            Environment::Development,
+            Arc::new(MockAppleVerifier {
+                result: Ok(crate::entitlement::VerifiedTransaction {
+                    notification_uuid: "purchase-1000000000000001".into(),
+                    notification_type: "SUBSCRIBED".into(),
+                    subtype: None,
+                    environment: "Sandbox".into(),
+                    original_transaction_id: "1000000000000000".into(),
+                    transaction_id: "1000000000000001".into(),
+                    account_id: account_id.into(),
+                    product_id: "com.raemote.premium.monthly".into(),
+                    expires_date_ms: Some(expires),
+                    revocation_date_ms: None,
+                }),
+            }),
+        );
+        let app = router(state.clone());
+        let verifier = URL_SAFE_NO_PAD.encode([9u8; 32]);
+
+        let create = serde_json::json!({
+            "account_id": account_id,
+            "verifier": verifier,
+        });
+        let body = serde_json::to_vec(&create).unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/accounts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["plan"], "free");
+
+        let purchase = serde_json::json!({ "signed_transaction": "mock-jws" });
+        let body = serde_json::to_vec(&purchase).unwrap();
+        let path = format!("/v1/accounts/{account_id}/purchase");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("authorization", format!("Bearer {verifier}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let purchased = json_body(response).await;
+        assert_eq!(purchased["plan"], "premium");
+        assert_eq!(purchased["limits"]["push_per_day"], 1000);
+
+        let credential_path = format!(
+            "/v1/accounts/{account_id}/servers/{}/credential",
+            edge_node()
+        );
+        let body = serde_json::to_vec(&enrollment_body()).unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(credential_path)
+                    .header("authorization", format!("Bearer {verifier}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let credential = json_body(response).await;
+        let token = credential["server_token"].as_str().unwrap().to_string();
+        let server_id = credential["server_id"].as_str().unwrap().to_string();
+        assert!(!server_id.is_empty());
+        let stored: (String,) =
+            sqlx::query_as("SELECT token_hash FROM servers WHERE server_id = ?")
+                .bind(&server_id)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored.0, crate::auth::hash_token(&token));
+
+        // The same proof must not be replayable.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/accounts/{account_id}/servers/{}/credential",
+                        edge_node()
+                    ))
+                    .header("authorization", format!("Bearer {verifier}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        let response = app
+            .clone()
+            .oneshot(signed_request("GET", "/v1/usage", &[], &token, 77))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let usage = json_body(response).await;
+        assert_eq!(usage["plan"], "premium");
+        assert_eq!(usage["limit"], 1000);
+
+        let delete_path = format!("/v1/accounts/{account_id}");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(delete_path)
+                    .header("authorization", format!("Bearer {verifier}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .oneshot(signed_request("GET", "/v1/usage", &[], &token, 78))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn a_subscription_cannot_move_between_accounts() {
         let dir = tempfile::tempdir().unwrap();
         let sink = dir.path().join("apns.jsonl");
@@ -1234,13 +1780,12 @@ mod tests {
         };
         assert!(apply_apple_event(&db, &event).await.unwrap());
 
-        let transaction_owner: (String,) = sqlx::query_as(
-            "SELECT account_id FROM transactions WHERE original_transaction_id = ?",
-        )
-        .bind("1000000000000000")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+        let transaction_owner: (String,) =
+            sqlx::query_as("SELECT account_id FROM transactions WHERE original_transaction_id = ?")
+                .bind("1000000000000000")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert_eq!(transaction_owner.0, owner);
         let stranger_plan: (String, String) =
             sqlx::query_as("SELECT plan, status FROM accounts WHERE id = ?")

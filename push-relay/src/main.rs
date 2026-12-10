@@ -23,9 +23,7 @@ use apns::{ApnsSender, MockApns, RealApns, parse_environment};
 use clap::{Args, Parser, Subcommand};
 use crypto::MasterKey;
 use db::Database;
-use entitlement::{
-    AppleNotificationVerifier, ConfiguredAppleVerifier, UnconfiguredAppleVerifier,
-};
+use entitlement::{AppleNotificationVerifier, ConfiguredAppleVerifier, UnconfiguredAppleVerifier};
 
 /// Push relay and entitlement service.
 #[derive(Debug, Parser)]
@@ -212,6 +210,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
     if !args.listen.ip().is_loopback() && args.mock_apns.is_some() {
         bail!("--mock-apns is only allowed on a loopback listener");
     }
+    if !args.listen.ip().is_loopback() && args.dev_server_token.is_some() {
+        bail!("--dev-server-token is only allowed on a loopback listener");
+    }
     let environment = parse_environment(&args.apns_env)?;
     let topics = validated_topics(&args.apns_topics)?;
     let master = load_master_key(&args)?;
@@ -269,14 +270,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         )?)
     };
 
-    let state = server::AppState::new(
-        db,
-        apns,
-        master,
-        topics,
-        environment,
-        apple,
-    );
+    let state = server::AppState::new(db, apns, master, topics, environment, apple);
     let app = server::router(state);
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
