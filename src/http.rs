@@ -1651,6 +1651,84 @@ mod tests {
         );
     }
 
+    /// Exercise the real HTTP route, not just the persistence helper: a PUT
+    /// with a JSON body and `Content-Length` must produce a response and save
+    /// the credential. This is the regression test for the `examples/client
+    /// request` hang observed during the first live mock-relay run.
+    #[tokio::test]
+    async fn push_credential_route_reads_json_and_responds() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let auth_path = dir.path().join("authorized_nodes");
+        let names_path = dir.path().join("device_names");
+        let scopes_path = dir.path().join("device_scopes");
+        let node = test_node_id();
+
+        let state = Arc::new(
+            AppState::new(
+                Arc::new(RwLock::new(Config::default())),
+                Arc::new(RwLock::new(Catalog::empty())),
+                node,
+            )
+            .with_config_path(config_path.clone()),
+        );
+        let auth = Arc::new(AuthState::load_at(auth_path, names_path, scopes_path, 10).unwrap());
+        let token = auth.mint_token(Duration::from_secs(60));
+        assert!(auth.authenticate(node, &token.token_hex).is_allowed());
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let service_state = state.clone();
+        let service_auth = auth.clone();
+        let server = tokio::spawn(async move {
+            let service = service_fn(move |req| {
+                let state = service_state.clone();
+                let auth = service_auth.clone();
+                async move { handle(req, state, auth, node).await }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(server_io), service)
+                .await
+                .unwrap();
+        });
+
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+        let client = tokio::spawn(connection);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "server_id": "22222222-2222-4222-8222-222222222222",
+            "server_token": "server-token-at-least-16",
+            "relay_url": "https://push.example.com/",
+        }))
+        .unwrap();
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri("/_hub/push/credential")
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .header(hyper::header::CONTENT_LENGTH, body.len())
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+            .await
+            .expect("the credential route must respond without hanging")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["enabled"], true);
+        assert_eq!(json["server_id"], "22222222-2222-4222-8222-222222222222");
+
+        let saved = crate::config::load(&config_path).unwrap();
+        assert!(saved.push.enabled);
+        assert_eq!(saved.push.server_token, "server-token-at-least-16");
+
+        drop(sender);
+        server.abort();
+        client.abort();
+    }
+
     #[tokio::test]
     async fn a_phone_install_rejects_plain_http_and_bad_tokens() {
         let dir = tempfile::tempdir().unwrap();
