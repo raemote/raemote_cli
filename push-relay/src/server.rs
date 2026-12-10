@@ -573,6 +573,27 @@ async fn apply_apple_event(
     db: &Database,
     event: &crate::entitlement::VerifiedTransaction,
 ) -> Result<bool, ApiError> {
+    let owned_by: Option<(String,)> = sqlx::query_as(
+        "SELECT account_id FROM transactions WHERE original_transaction_id = ?",
+    )
+    .bind(&event.original_transaction_id)
+    .fetch_optional(db.pool())
+    .await?;
+    if let Some((existing_account,)) = owned_by
+        && existing_account != event.account_id
+    {
+        // A subscription belongs to one Raemote account. Never let a later
+        // notification silently move it; the user needs support-assisted
+        // recovery, and the existing account keeps its entitlement.
+        tracing::warn!(
+            original_transaction_id = %event.original_transaction_id,
+            existing_account = %existing_account,
+            event_account = %event.account_id,
+            notification = %event.notification_type,
+            "App Store subscription is already linked to a different account; ignoring event"
+        );
+        return Ok(true);
+    }
     let account: Option<Account> = sqlx::query_as(
         "SELECT id, verifier_hash, plan, status, valid_until, suspended
          FROM accounts WHERE id = ?",
@@ -1166,6 +1187,68 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(json_body(response).await["error"], "account_suspended");
+    }
+
+    #[tokio::test]
+    async fn a_subscription_cannot_move_between_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("apns.jsonl");
+        let (state, _server_id, _token) = test_state(&sink).await;
+        let db = state.db.clone();
+        let owner = "11111111-1111-4111-8111-111111111111";
+        let stranger = "33333333-3333-4333-8333-333333333333";
+        sqlx::query(
+            "INSERT INTO accounts (id, verifier_hash, plan, status, valid_until, suspended, created_at)
+             VALUES (?, '', 'free', 'active', NULL, 0, ?)",
+        )
+        .bind(stranger)
+        .bind(now_unix() as i64)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO transactions
+                (original_transaction_id, account_id, product_id, environment,
+                 expires_at, revoked_at, updated_at)
+             VALUES ('1000000000000000', ?, 'com.raemote.premium.monthly',
+                     'Sandbox', ?, NULL, ?)",
+        )
+        .bind(owner)
+        .bind((now_unix() + 3600) as i64)
+        .bind(now_unix() as i64)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let event = crate::entitlement::VerifiedTransaction {
+            notification_uuid: "44444444-4444-4444-8444-444444444444".into(),
+            notification_type: "DID_RENEW".into(),
+            subtype: None,
+            environment: "Sandbox".into(),
+            original_transaction_id: "1000000000000000".into(),
+            transaction_id: "1000000000000001".into(),
+            account_id: stranger.into(),
+            product_id: "com.raemote.premium.monthly".into(),
+            expires_date_ms: Some((now_unix() + 7200) as i64 * 1000),
+            revocation_date_ms: None,
+        };
+        assert!(apply_apple_event(&db, &event).await.unwrap());
+
+        let transaction_owner: (String,) = sqlx::query_as(
+            "SELECT account_id FROM transactions WHERE original_transaction_id = ?",
+        )
+        .bind("1000000000000000")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(transaction_owner.0, owner);
+        let stranger_plan: (String, String) =
+            sqlx::query_as("SELECT plan, status FROM accounts WHERE id = ?")
+                .bind(stranger)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stranger_plan, ("free".into(), "active".into()));
     }
 
     #[tokio::test]
