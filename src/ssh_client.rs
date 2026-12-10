@@ -49,17 +49,20 @@ pub async fn run(target: &str, proxy: bool) -> Result<()> {
     if !proxy {
         println!("device node id: {}", endpoint.id());
     }
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(node, crate::ssh::SSH_ALPN))
-        .await
-        .context("timed out connecting for SSH")?
-        .with_context(|| {
-            format!(
-                "could not reach {} over the SSH ALPN — is raemoted running with \
+    let conn = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        endpoint.connect(node, crate::ssh::SSH_ALPN),
+    )
+    .await
+    .context("timed out connecting for SSH")?
+    .with_context(|| {
+        format!(
+            "could not reach {} over the SSH ALPN — is raemoted running with \
                  sshd enabled, and is this machine paired? (see `raemote pair` \
                  then `raemote connect <link>`)",
-                node.fmt_short()
-            )
-        })?;
+            node.fmt_short()
+        )
+    })?;
     // The server closes unauthorized/disabled sessions immediately; give the
     // close reason a beat to arrive instead of failing at the first stream.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -110,7 +113,10 @@ pub async fn run(target: &str, proxy: bool) -> Result<()> {
         }
     });
 
-    eprintln!("SSH login to {} as {username} over raemote/ssh/0 …", node.fmt_short());
+    eprintln!(
+        "SSH login to {} as {username} over raemote/ssh/0 …",
+        node.fmt_short()
+    );
     let status = Command::new("ssh")
         .arg("-p")
         .arg(port.to_string())
@@ -137,7 +143,8 @@ pub async fn run(target: &str, proxy: bool) -> Result<()> {
         }
         if let Some(err) = probe.close_reason() {
             eprintln!("raemote: SSH tunnel closed: {err}");
-        } else if let Ok(err) = tokio::time::timeout(Duration::from_millis(50), probe.closed()).await
+        } else if let Ok(err) =
+            tokio::time::timeout(Duration::from_millis(50), probe.closed()).await
         {
             eprintln!("raemote: SSH tunnel closed: {err}");
         }
@@ -353,10 +360,7 @@ mod tests {
             let restores_a_default =
                 token == "[?7h" || token == "[?25h" || token == "[r" || token == "(B";
             assert!(
-                restores_a_default
-                    || token.ends_with('l')
-                    || token.ends_with('m')
-                    || token == ">",
+                restores_a_default || token.ends_with('l') || token.ends_with('m') || token == ">",
                 "unexpected terminal sequence {token:?}"
             );
         }

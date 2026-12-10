@@ -78,43 +78,43 @@ impl ListenerFilter {
 
 /// Ports that are never exposed: remote-access, databases, printers, etc.
 pub const BUILTIN_EXCLUDE_PORTS: &[u16] = &[
-    22,    // ssh
-    25,    // smtp
-    53,    // dns
-    88,    // kerberos
-    110,   // pop3
-    111,   // rpcbind
-    135,   // msrpc
+    22,  // ssh
+    25,  // smtp
+    53,  // dns
+    88,  // kerberos
+    110, // pop3
+    111, // rpcbind
+    135, // msrpc
     137, 138, 139, // netbios
-    143,   // imap
-    161, 162, // snmp
-    389,   // ldap
-    445,   // smb
-    465,   // smtps
-    514,   // syslog
-    515,   // lpd
-    548,   // afp
-    587,   // submission
-    631,   // ipp
-    636,   // ldaps
-    873,   // rsync
-    993,   // imaps
-    995,   // pop3s
-    1080,  // socks
-    1433,  // mssql
-    1521,  // oracle
-    1723,  // pptp
-    2049,  // nfs
+    143, // imap
+    161, 162,  // snmp
+    389,  // ldap
+    445,  // smb
+    465,  // smtps
+    514,  // syslog
+    515,  // lpd
+    548,  // afp
+    587,  // submission
+    631,  // ipp
+    636,  // ldaps
+    873,  // rsync
+    993,  // imaps
+    995,  // pop3s
+    1080, // socks
+    1433, // mssql
+    1521, // oracle
+    1723, // pptp
+    2049, // nfs
     2375, 2376, // docker daemon
-    3306,  // mysql
-    3389,  // rdp
-    5000,  // airplay receiver
-    5353,  // mdns
-    5432,  // postgres
-    5900,  // vnc
-    6379,  // redis
-    7000,  // airplay
-    9200, 9300, // elasticsearch
+    3306, // mysql
+    3389, // rdp
+    5000, // airplay receiver
+    5353, // mdns
+    5432, // postgres
+    5900, // vnc
+    6379, // redis
+    7000, // airplay
+    9200, 9300,  // elasticsearch
     27017, // mongodb
 ];
 
@@ -164,10 +164,7 @@ pub const BUILTIN_EXCLUDE_PROCESSES: &[&str] = &[
 /// `include_unattributed` folds in listening sockets whose owning process we
 /// can't read (see `merge_unattributed`); without it, a root-owned service like
 /// a system `nginx` is invisible.
-pub fn enumerate(
-    filter: &ListenerFilter,
-    include_unattributed: bool,
-) -> Result<FilterOutcome> {
+pub fn enumerate(filter: &ListenerFilter, include_unattributed: bool) -> Result<FilterOutcome> {
     let all: Vec<listeners::Listener> = listeners::get_all()
         .map_err(|e| anyhow::anyhow!("failed to enumerate listeners: {e}"))?
         .into_iter()
@@ -271,10 +268,7 @@ pub fn merge_unattributed(
 }
 
 /// Pure filtering step, split out for testing without OS access.
-pub fn filter_listeners(
-    all: &[listeners::Listener],
-    filter: &ListenerFilter,
-) -> Vec<Candidate> {
+pub fn filter_listeners(all: &[listeners::Listener], filter: &ListenerFilter) -> Vec<Candidate> {
     filter_listeners_detailed(all, filter).candidates
 }
 
@@ -317,7 +311,9 @@ pub fn filter_listeners_detailed(
             continue;
         }
         if let Some(name) = process.as_deref()
-            && filter.exclude_processes.contains(&name.to_ascii_lowercase())
+            && filter
+                .exclude_processes
+                .contains(&name.to_ascii_lowercase())
         {
             skip(SkipReason::ExcludedProcess, &mut skipped);
             continue;
@@ -399,7 +395,12 @@ mod tests {
         // What an unreadable (e.g. root-owned) listener looks like: the socket
         // is in the table, no process could be attributed to it.
         let merged = merge_unattributed(
-            vec![listener("127.0.0.1:5173", Protocol::TCP, SocketState::Listen, "node")],
+            vec![listener(
+                "127.0.0.1:5173",
+                Protocol::TCP,
+                SocketState::Listen,
+                "node",
+            )],
             vec![
                 "0.0.0.0:8080".parse().unwrap(),
                 // Already attributed — must not be duplicated.
@@ -430,7 +431,12 @@ mod tests {
     fn skips_non_tcp_non_listen_and_zero_port() {
         let all = vec![
             listener("127.0.0.1:5173", Protocol::UDP, SocketState::Unknown, "x"),
-            listener("127.0.0.1:5174", Protocol::TCP, SocketState::Established, "x"),
+            listener(
+                "127.0.0.1:5174",
+                Protocol::TCP,
+                SocketState::Established,
+                "x",
+            ),
             listener("127.0.0.1:0", Protocol::TCP, SocketState::Listen, "x"),
         ];
         assert!(filter_listeners(&all, &filter()).is_empty());
@@ -440,7 +446,12 @@ mod tests {
     fn skips_low_and_denylisted_ports() {
         let all = vec![
             listener("127.0.0.1:80", Protocol::TCP, SocketState::Listen, "x"),
-            listener("127.0.0.1:3306", Protocol::TCP, SocketState::Listen, "mysql"),
+            listener(
+                "127.0.0.1:3306",
+                Protocol::TCP,
+                SocketState::Listen,
+                "mysql",
+            ),
         ];
         assert!(filter_listeners(&all, &filter()).is_empty());
     }
@@ -492,8 +503,18 @@ mod tests {
         // otherwise see its own listeners appear as new apps and bind
         // listeners for those in turn — a loop growing every discovery cycle.
         let all = vec![
-            listener("127.0.0.1:7793", Protocol::TCP, SocketState::Listen, "raemote"),
-            listener("127.0.0.1:7790", Protocol::TCP, SocketState::Listen, "raemote"),
+            listener(
+                "127.0.0.1:7793",
+                Protocol::TCP,
+                SocketState::Listen,
+                "raemote",
+            ),
+            listener(
+                "127.0.0.1:7790",
+                Protocol::TCP,
+                SocketState::Listen,
+                "raemote",
+            ),
             listener("127.0.0.1:5173", Protocol::TCP, SocketState::Listen, "node"),
         ];
         let got = filter_listeners(&all, &filter());

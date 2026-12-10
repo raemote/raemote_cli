@@ -118,10 +118,7 @@ impl ProtocolHandler for BindHandler {
                     node = %node.fmt_short(),
                     "bind timed out after {BIND_TIMEOUT:?}"
                 );
-                connection.close(
-                    iroh::endpoint::VarInt::from_u32(408),
-                    b"bind timeout",
-                );
+                connection.close(iroh::endpoint::VarInt::from_u32(408), b"bind timeout");
                 Ok(())
             }
         }

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{Instant, timeout_at};
 
 use super::model::Origin;
 
@@ -371,9 +371,7 @@ fn extract_meta_content(body: &[u8], key: &str) -> Option<String> {
 
         let matches = attribute_value(tag, "name").is_some_and(|v| v.eq_ignore_ascii_case(key))
             || attribute_value(tag, "property").is_some_and(|v| v.eq_ignore_ascii_case(key));
-        if matches
-            && let Some(content) = attribute_value(tag, "content")
-        {
+        if matches && let Some(content) = attribute_value(tag, "content") {
             return Some(content);
         }
 
@@ -395,14 +393,10 @@ fn attribute_value(tag: &str, attr: &str) -> Option<String> {
             .next_back()
             .is_some_and(char::is_whitespace);
         let rest = tag[idx + attr.len()..].trim_start();
-        if preceded_by_space
-            && let Some(after_eq) = rest.strip_prefix('=')
-        {
+        if preceded_by_space && let Some(after_eq) = rest.strip_prefix('=') {
             let after_eq = after_eq.trim_start();
             let value = match after_eq.chars().next() {
-                Some(quote @ ('"' | '\'')) => {
-                    after_eq[1..].split(quote).next().unwrap_or_default()
-                }
+                Some(quote @ ('"' | '\'')) => after_eq[1..].split(quote).next().unwrap_or_default(),
                 _ => after_eq.split_whitespace().next().unwrap_or_default(),
             };
             return Some(value.to_string());
@@ -506,7 +500,10 @@ mod tests {
     #[tokio::test]
     async fn follows_redirect_to_a_titled_page() {
         let routes = vec![
-            ("/", "HTTP/1.1 302 Found\r\nLocation: /web/\r\nContent-Length: 0\r\n\r\n"),
+            (
+                "/",
+                "HTTP/1.1 302 Found\r\nLocation: /web/\r\nContent-Length: 0\r\n\r\n",
+            ),
             (
                 "/web/",
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 40\r\n\r\n<html><head><title>Jellyfin</title></head></html>",
@@ -547,9 +544,11 @@ mod tests {
     async fn rejects_non_http() {
         let port = serve_routes(vec![("/", "GARBAGE NOT HTTP\r\n\r\n")]).await;
         let origin = Origin::http("127.0.0.1", port);
-        assert!(probe_http(&origin, Duration::from_millis(1000))
-            .await
-            .is_none());
+        assert!(
+            probe_http(&origin, Duration::from_millis(1000))
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -564,7 +563,11 @@ mod tests {
         });
         let origin = Origin::http("127.0.0.1", port);
         let start = Instant::now();
-        assert!(probe_http(&origin, Duration::from_millis(150)).await.is_none());
+        assert!(
+            probe_http(&origin, Duration::from_millis(150))
+                .await
+                .is_none()
+        );
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
@@ -574,7 +577,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let origin = Origin::http("127.0.0.1", port);
-        assert!(probe_http(&origin, Duration::from_millis(200)).await.is_none());
+        assert!(
+            probe_http(&origin, Duration::from_millis(200))
+                .await
+                .is_none()
+        );
     }
 
     #[test]
@@ -653,7 +660,10 @@ mod tests {
     #[tokio::test]
     async fn probe_resolves_icon_against_the_redirected_path() {
         let routes = vec![
-            ("/", "HTTP/1.1 302 Found\r\nLocation: /web/\r\nContent-Length: 0\r\n\r\n"),
+            (
+                "/",
+                "HTTP/1.1 302 Found\r\nLocation: /web/\r\nContent-Length: 0\r\n\r\n",
+            ),
             (
                 "/web/",
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><title>A</title><link rel=\"icon\" href=\"icon.png\"></head></html>",

@@ -16,10 +16,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
-use iroh::EndpointId;
-use iroh::endpoint::presets;
-use iroh::SecretKey;
 use iroh::Endpoint;
+use iroh::EndpointId;
+use iroh::SecretKey;
+use iroh::endpoint::presets;
 
 const SERVE_ALPN: &[u8] = b"raemote/0";
 const BIND_ALPN: &[u8] = b"raemote/bind/0";
@@ -66,9 +66,7 @@ async fn main() -> Result<()> {
         }
         "get" => {
             let node = args.next().context(usage())?;
-            let path = args
-                .next()
-                .unwrap_or_else(|| "/_hub/catalog".to_string());
+            let path = args.next().unwrap_or_else(|| "/_hub/catalog".to_string());
             request(&endpoint, parse_node(&node)?, "GET", &path, None, &[]).await
         }
         "request" => {
@@ -150,7 +148,10 @@ async fn ws(endpoint: &Endpoint, node: EndpointId, path: &str, idle: u64) -> Res
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            println!("--- handshake ---\n{}", String::from_utf8_lossy(&buf[..pos + 4]));
+            println!(
+                "--- handshake ---\n{}",
+                String::from_utf8_lossy(&buf[..pos + 4])
+            );
             buf = buf[pos + 4..].to_vec();
             break;
         }
@@ -178,14 +179,23 @@ async fn ws(endpoint: &Endpoint, node: EndpointId, path: &str, idle: u64) -> Res
                     break;
                 }
                 Ok(Ok(Some(0))) | Ok(Ok(None)) => {
-                    println!("--- idle ---\nCLOSED after {:.1}s", start.elapsed().as_secs_f64());
+                    println!(
+                        "--- idle ---\nCLOSED after {:.1}s",
+                        start.elapsed().as_secs_f64()
+                    );
                     break;
                 }
                 Ok(Ok(Some(n))) => {
-                    println!("--- idle ---\nreceived {n} bytes at {:.1}s", start.elapsed().as_secs_f64());
+                    println!(
+                        "--- idle ---\nreceived {n} bytes at {:.1}s",
+                        start.elapsed().as_secs_f64()
+                    );
                 }
                 Ok(Err(err)) => {
-                    println!("--- idle ---\nERROR after {:.1}s: {err}", start.elapsed().as_secs_f64());
+                    println!(
+                        "--- idle ---\nERROR after {:.1}s: {err}",
+                        start.elapsed().as_secs_f64()
+                    );
                     break;
                 }
             }
@@ -212,7 +222,10 @@ async fn ws(endpoint: &Endpoint, node: EndpointId, path: &str, idle: u64) -> Res
             buf.extend_from_slice(&tmp[..n]);
         }
         if buf.len() >= 2 + len {
-            println!("--- echo ---\n{}", String::from_utf8_lossy(&buf[2..2 + len]));
+            println!(
+                "--- echo ---\n{}",
+                String::from_utf8_lossy(&buf[2..2 + len])
+            );
         }
     }
 
@@ -273,8 +286,8 @@ fn load_or_create_client_key(explicit: Option<&Path>) -> Result<SecretKey> {
         None => client_key_path()?,
     };
     if path.exists() {
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         let bytes: [u8; 32] = bytes
             .as_slice()
             .try_into()

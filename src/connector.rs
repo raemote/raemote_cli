@@ -405,10 +405,7 @@ fn one_candidate(
 ) -> Result<EndpointId> {
     match matches.as_slice() {
         [(_, node, _)] => Ok(*node),
-        _ => Err(ambiguous(
-            target,
-            matches.into_iter().copied().collect(),
-        )),
+        _ => Err(ambiguous(target, matches.into_iter().copied().collect())),
     }
 }
 
@@ -417,7 +414,9 @@ fn ambiguous(target: &str, matches: Vec<(&str, EndpointId, &KnownServer)>) -> an
     for (id, _, entry) in matches {
         message.push_str(&format!("  {:<24} {}\n", server_label(id, entry), id));
     }
-    message.push_str("Use a longer node-id prefix or give one a unique nickname (see `raemote servers list`).");
+    message.push_str(
+        "Use a longer node-id prefix or give one a unique nickname (see `raemote servers list`).",
+    );
     anyhow::anyhow!(message)
 }
 
@@ -481,9 +480,7 @@ fn rename_server_in(path: &Path, target: &str, nickname: &str) -> Result<ServerS
                     .is_some_and(|name| name.eq_ignore_ascii_case(nickname))
         })
     {
-        anyhow::bail!(
-            "nickname {nickname:?} is already used by {other}; nicknames must be unique"
-        );
+        anyhow::bail!("nickname {nickname:?} is already used by {other}; nicknames must be unique");
     }
 
     let entry = state.servers.entry(key.clone()).or_default();
@@ -507,9 +504,7 @@ pub(crate) async fn build_endpoint() -> Result<Endpoint> {
     let mut builder = Endpoint::builder(presets::N0)
         // The CLI is a client: discover servers, but don't announce this
         // machine's endpoint on every LAN it joins.
-        .address_lookup(
-            iroh_mdns_address_lookup::MdnsAddressLookup::builder().advertise(false),
-        )
+        .address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder().advertise(false))
         .secret_key(secret);
 
     // Mirror the daemon's outbound-proxy and relay settings so a server that
@@ -549,8 +544,8 @@ pub(crate) async fn build_endpoint() -> Result<Endpoint> {
 pub(crate) fn load_or_create_client_key() -> Result<SecretKey> {
     let path = client_key_path()?;
     if path.exists() {
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         let bytes: [u8; 32] = bytes
             .as_slice()
             .try_into()
@@ -636,10 +631,13 @@ impl Remote {
         if let Some(conn) = self.conn.lock().await.clone() {
             return Ok(conn);
         }
-        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(self.node, SERVE_ALPN))
-            .await
-            .context("timed out connecting to the server")?
-            .context("failed to reach the server — is raemoted running, and this device paired?")?;
+        let conn = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.endpoint.connect(self.node, SERVE_ALPN),
+        )
+        .await
+        .context("timed out connecting to the server")?
+        .context("failed to reach the server — is raemoted running, and this device paired?")?;
         *self.conn.lock().await = Some(conn.clone());
         Ok(conn)
     }
@@ -827,10 +825,7 @@ impl AppPorts {
     /// app that doesn't have one yet, persist any changes, and return the
     /// name→port map plus the listeners still to be spawned (split out so the
     /// port logic is unit-testable without an iroh endpoint).
-    fn assign_all(
-        &self,
-        apps: &[CatalogEntry],
-    ) -> (HashMap<String, u16>, Vec<PendingListener>) {
+    fn assign_all(&self, apps: &[CatalogEntry]) -> (HashMap<String, u16>, Vec<PendingListener>) {
         let mut pending = Vec::new();
         let mut changed = false;
         let (map, stored) = {
@@ -919,7 +914,9 @@ impl AppPorts {
 async fn serve(remote: Arc<Remote>, ports: Arc<AppPorts>, port: u16) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
-        .with_context(|| format!("cannot listen on 127.0.0.1:{port} — already in use? try --port"))?;
+        .with_context(|| {
+            format!("cannot listen on 127.0.0.1:{port} — already in use? try --port")
+        })?;
     loop {
         let (sock, _) = listener.accept().await?;
         let remote = remote.clone();
@@ -956,7 +953,13 @@ fn app_target(name: &str, path: &str, query: &str) -> String {
     target
 }
 
-async fn handle_conn(mut rd: OwnedReadHalf, wr: OwnedWriteHalf, remote: Arc<Remote>, port: u16, route: Route) {
+async fn handle_conn(
+    mut rd: OwnedReadHalf,
+    wr: OwnedWriteHalf,
+    remote: Arc<Remote>,
+    port: u16,
+    route: Route,
+) {
     let mut wr = wr;
     let buf = match read_head(&mut rd).await {
         Some(buf) => buf,
@@ -1146,8 +1149,14 @@ async fn handle_index(
             render_error("Could not reach the server", &format!("{err:#}")),
         ),
     };
-    let _ = write_response(wr, status, "text/html; charset=utf-8", page.as_bytes(), !head_only)
-        .await;
+    let _ = write_response(
+        wr,
+        status,
+        "text/html; charset=utf-8",
+        page.as_bytes(),
+        !head_only,
+    )
+    .await;
 }
 
 async fn build_page(remote: &Arc<Remote>, ports: &AppPorts, refresh: bool) -> Result<String> {
@@ -1211,7 +1220,11 @@ struct CatalogEntry {
 /// without one — no free port left — fall back to path links on the index
 /// port, which the index redirects to the app port when it exists).
 fn render_page(info: &ServerInfo, apps: &[CatalogEntry], ports: &HashMap<String, u16>) -> String {
-    let count = format!("{} app{}", apps.len(), if apps.len() == 1 { "" } else { "s" });
+    let count = format!(
+        "{} app{}",
+        apps.len(),
+        if apps.len() == 1 { "" } else { "s" }
+    );
     let summary = match &info.version {
         Some(version) => format!("{count} · raemote {version}"),
         None => count,
@@ -1395,7 +1408,14 @@ async fn forward(
             "502 Bad Gateway"
         };
         let page = render_error("Could not reach the server", &err.message);
-        let _ = write_response(wr, status, "text/html; charset=utf-8", page.as_bytes(), true).await;
+        let _ = write_response(
+            wr,
+            status,
+            "text/html; charset=utf-8",
+            page.as_bytes(),
+            true,
+        )
+        .await;
         return;
     }
 }
@@ -1451,11 +1471,9 @@ async fn try_forward_once(
             responded: err.responded,
             stalled: matches!(err.kind, PumpKind::Stalled),
             message: match err.kind {
-                PumpKind::Stalled => {
-                    "the server accepted the connection but sent no response \
+                PumpKind::Stalled => "the server accepted the connection but sent no response \
                      within 15 seconds"
-                        .to_string()
-                }
+                    .to_string(),
                 PumpKind::Io(_) if err.responded => {
                     "the connection to the app was lost mid-response".to_string()
                 }
@@ -1469,10 +1487,7 @@ async fn try_forward_once(
 /// byte reached it. The first byte is bounded by [`FIRST_BYTE_TIMEOUT`]; after
 /// that the pump runs until the server finishes (QUIC's own idle timeout
 /// handles a dead peer).
-async fn pump_response(
-    mut recv: RecvStream,
-    wr: &mut OwnedWriteHalf,
-) -> Result<bool, PumpErr> {
+async fn pump_response(mut recv: RecvStream, wr: &mut OwnedWriteHalf) -> Result<bool, PumpErr> {
     let mut responded = false;
     let mut first = true;
     let mut buf = [0u8; 8192];
@@ -1483,7 +1498,7 @@ async fn pump_response(
                     return Err(PumpErr {
                         responded,
                         kind: PumpKind::Stalled,
-                    })
+                    });
                 }
                 Ok(res) => res,
             }
@@ -1506,7 +1521,7 @@ async fn pump_response(
                 return Err(PumpErr {
                     responded,
                     kind: PumpKind::Io(std::io::Error::other(err)),
-                })
+                });
             }
         }
     }
@@ -1563,9 +1578,20 @@ async fn write_response(
     Ok(())
 }
 
-async fn write_error(wr: &mut OwnedWriteHalf, status_line: &str, message: &str) -> std::io::Result<()> {
+async fn write_error(
+    wr: &mut OwnedWriteHalf,
+    status_line: &str,
+    message: &str,
+) -> std::io::Result<()> {
     let body = format!("{status_line}: {message}\n");
-    write_response(wr, status_line, "text/plain; charset=utf-8", body.as_bytes(), true).await
+    write_response(
+        wr,
+        status_line,
+        "text/plain; charset=utf-8",
+        body.as_bytes(),
+        true,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1594,7 +1620,9 @@ fn spawn_browser(url: &str) -> std::io::Result<std::process::Child> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn spawn_browser(_url: &str) -> std::io::Result<std::process::Child> {
-    Err(std::io::Error::other("no browser launcher for this platform"))
+    Err(std::io::Error::other(
+        "no browser launcher for this platform",
+    ))
 }
 
 fn open_browser(url: &str) {
@@ -1683,7 +1711,10 @@ mod tests {
 
     #[test]
     fn parse_bind_uri_accepts_the_pair_link() {
-        let uri = format!("raemote://bind?node={}&token=abc123&exp=1700000000", node(1));
+        let uri = format!(
+            "raemote://bind?node={}&token=abc123&exp=1700000000",
+            node(1)
+        );
         let (parsed, token) = parse_bind_uri(&uri).unwrap();
         assert_eq!(parsed, node(1));
         assert_eq!(token, "abc123");
@@ -1710,7 +1741,11 @@ mod tests {
         assert!(!out.to_ascii_lowercase().contains("connection: keep-alive"));
         assert!(out.ends_with("\r\n\r\n"));
         let lower = out.to_ascii_lowercase();
-        assert_eq!(lower.matches("connection:").count(), 1, "exactly one Connection");
+        assert_eq!(
+            lower.matches("connection:").count(),
+            1,
+            "exactly one Connection"
+        );
     }
 
     #[test]
@@ -1739,7 +1774,10 @@ mod tests {
             parse_head("GET http://127.0.0.1:7788/app/wiki/Main HTTP/1.1\r\nHost: x\r\n").unwrap();
         assert_eq!(head.target, "/app/wiki/Main");
         assert!(head.first_line.starts_with("GET /app/wiki/Main HTTP/1.1"));
-        assert!(parse_head("GET / HTTP/1.0\r\n").is_some(), "1.0 is still HTTP");
+        assert!(
+            parse_head("GET / HTTP/1.0\r\n").is_some(),
+            "1.0 is still HTTP"
+        );
         assert!(parse_head("GET /\r\n").is_none(), "missing version");
         assert!(parse_head("not a request\r\n").is_none());
     }
@@ -1782,7 +1820,10 @@ mod tests {
         let page = render_page(&info, &apps, &ports);
         assert!(!page.contains("<script>"), "raw script must be escaped");
         assert!(page.contains("&lt;script&gt;"));
-        assert!(page.contains("__APPS__ &lt;script&gt;"), "title token not re-expanded");
+        assert!(
+            page.contains("__APPS__ &lt;script&gt;"),
+            "title token not re-expanded"
+        );
         assert!(page.contains("Main &amp; &lt;Page&gt;"));
         assert!(
             page.contains("href=\"http://127.0.0.1:7791/\""),
@@ -1793,7 +1834,10 @@ mod tests {
             "an app without a port falls back to the path link"
         );
         assert!(page.contains("src=\"/app/wiki/favicon.ico\""));
-        assert!(page.contains("<span class=\"mono\">N</span>"), "monogram fallback");
+        assert!(
+            page.contains("<span class=\"mono\">N</span>"),
+            "monogram fallback"
+        );
         assert!(page.contains(":8080"));
         assert!(page.contains("raemote 0.1.3"));
         assert!(!page.contains("__SUMMARY__"), "all tokens replaced");
@@ -1832,12 +1876,17 @@ mod tests {
         assert!(page.contains(
             "<a class=\"app\" href=\"http://127.0.0.1:7791/\" target=\"_blank\" rel=\"noopener\">"
         ));
-        assert!(page.contains(
-            "<a class=\"app\" href=\"/app/notes\" target=\"_blank\" rel=\"noopener\">"
-        ));
+        assert!(
+            page.contains(
+                "<a class=\"app\" href=\"/app/notes\" target=\"_blank\" rel=\"noopener\">"
+            )
+        );
         // Refresh navigates the catalog itself — it must stay in this tab.
         assert!(page.contains("<a class=\"btn\" href=\"/?refresh=1\">Refresh</a>"));
-        assert!(!page.contains("/?refresh=1\" target"), "Refresh is not a new tab");
+        assert!(
+            !page.contains("/?refresh=1\" target"),
+            "Refresh is not a new tab"
+        );
     }
 
     #[test]
@@ -1876,7 +1925,11 @@ mod tests {
         save_server_to(&path, node(7), Some("Living Room Mac")).unwrap();
         save_server_to(&path, node(8), Some("Office Mac")).unwrap();
         let mut state = read_state(&path).unwrap();
-        state.servers.get_mut(&node(7).to_string()).unwrap().nickname = Some("mymachine_1".into());
+        state
+            .servers
+            .get_mut(&node(7).to_string())
+            .unwrap()
+            .nickname = Some("mymachine_1".into());
         write_state(&path, &state).unwrap();
         let state = read_state(&path).unwrap();
 
@@ -1885,7 +1938,10 @@ mod tests {
         assert_eq!(resolve_known(&state, "living room").unwrap(), node(7));
         let prefix = &node(8).to_string()[..12];
         assert_eq!(resolve_known(&state, prefix).unwrap(), node(8));
-        assert_eq!(resolve_known(&state, &prefix.to_uppercase()).unwrap(), node(8));
+        assert_eq!(
+            resolve_known(&state, &prefix.to_uppercase()).unwrap(),
+            node(8)
+        );
 
         assert!(resolve_known(&state, "nope").is_err());
     }
@@ -1897,8 +1953,16 @@ mod tests {
         save_server_to(&path, node(7), Some("Mac")).unwrap();
         save_server_to(&path, node(8), Some("Other")).unwrap();
         let mut state = read_state(&path).unwrap();
-        state.servers.get_mut(&node(7).to_string()).unwrap().nickname = Some("mac-one".into());
-        state.servers.get_mut(&node(8).to_string()).unwrap().nickname = Some("mac-two".into());
+        state
+            .servers
+            .get_mut(&node(7).to_string())
+            .unwrap()
+            .nickname = Some("mac-one".into());
+        state
+            .servers
+            .get_mut(&node(8).to_string())
+            .unwrap()
+            .nickname = Some("mac-two".into());
         write_state(&path, &state).unwrap();
         let state = read_state(&path).unwrap();
 
@@ -1932,7 +1996,10 @@ mod tests {
 
         let summary = rename_server_in(&path, &node(7).to_string(), "mymachine_1").unwrap();
         assert_eq!(summary.nickname.as_deref(), Some("mymachine_1"));
-        assert_eq!(resolve_known(&read_state(&path).unwrap(), "mymachine_1").unwrap(), node(7));
+        assert_eq!(
+            resolve_known(&read_state(&path).unwrap(), "mymachine_1").unwrap(),
+            node(7)
+        );
 
         let err = rename_server_in(&path, &node(8).to_string(), "MYMACHINE_1")
             .unwrap_err()
@@ -1986,7 +2053,10 @@ mod tests {
         // Relative *and* root-absolute refs from a page arrive as plain paths
         // on the app's port (the old /app/lib/… 404 case) and are re-mounted.
         assert_eq!(app_target("wiki", "/lib/x.css", ""), "/app/wiki/lib/x.css");
-        assert_eq!(app_target("wiki", "/lib/x.css", "v=2"), "/app/wiki/lib/x.css?v=2");
+        assert_eq!(
+            app_target("wiki", "/lib/x.css", "v=2"),
+            "/app/wiki/lib/x.css?v=2"
+        );
         assert_eq!(
             app_target("miniwerm", "/lib/@wterm/dom/src/terminal.css", ""),
             "/app/miniwerm/lib/@wterm/dom/src/terminal.css"

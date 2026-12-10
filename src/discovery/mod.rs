@@ -219,8 +219,7 @@ impl DiscoveryEngine {
 
     fn rebuild_catalog(&self) {
         let manual = self.config.read().expect("config poisoned").apps.clone();
-        let discovered: Vec<DiscoveredApp> =
-            self.cache.values().map(|c| c.app.clone()).collect();
+        let discovered: Vec<DiscoveredApp> = self.cache.values().map(|c| c.app.clone()).collect();
         // Carry the previous name→origin pins so a published name is never
         // silently handed to a different origin (name-squatting guard).
         let previous = self

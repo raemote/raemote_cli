@@ -318,17 +318,12 @@ mod tests {
         let forward = Catalog::rebuild(&[], &[a.clone(), b.clone()]);
         let backward = Catalog::rebuild(&[], &[b, a]);
 
-        let names = |c: &Catalog| -> Vec<String> {
-            c.apps().iter().map(|app| app.name.clone()).collect()
-        };
+        let names =
+            |c: &Catalog| -> Vec<String> { c.apps().iter().map(|app| app.name.clone()).collect() };
         assert_eq!(names(&forward), names(&backward));
         // The lower port keeps the plain name.
         assert_eq!(
-            forward
-                .find("spis")
-                .expect("plain name exists")
-                .origin
-                .port,
+            forward.find("spis").expect("plain name exists").origin.port,
             8080
         );
     }
@@ -417,7 +412,11 @@ mod tests {
         let third = Catalog::rebuild_with_pins(&[], &[discovered("SPIS", 3000)], second.pinned());
         assert!(third.find("spis").is_none());
         assert_eq!(
-            third.find("spis-3000").expect("name stable after grace").origin.port,
+            third
+                .find("spis-3000")
+                .expect("name stable after grace")
+                .origin
+                .port,
             3000
         );
     }

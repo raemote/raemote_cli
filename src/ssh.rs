@@ -130,7 +130,10 @@ impl ProtocolHandler for SshHandler {
                     %target,
                     "no local ssh server listening"
                 );
-                connection.close(VarInt::from_u32(ERR_NO_SSH_SERVER), b"ssh server unavailable");
+                connection.close(
+                    VarInt::from_u32(ERR_NO_SSH_SERVER),
+                    b"ssh server unavailable",
+                );
                 return Ok(());
             }
         };

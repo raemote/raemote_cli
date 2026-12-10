@@ -19,13 +19,10 @@ pub const RETRY_AFTER_FAILURE_SECS: u64 = 60 * 60;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 
-const GITEE_RELEASE_API: &str =
-    "https://gitee.com/api/v5/repos/pppkin/raemote_cli/releases/latest";
-const GITHUB_RELEASE_API: &str =
-    "https://api.github.com/repos/raemote/raemote_cli/releases/latest";
+const GITEE_RELEASE_API: &str = "https://gitee.com/api/v5/repos/pppkin/raemote_cli/releases/latest";
+const GITHUB_RELEASE_API: &str = "https://api.github.com/repos/raemote/raemote_cli/releases/latest";
 const GITEE_INSTALL_SCRIPT: &str = "https://gitee.com/pppkin/raemote_cli/raw/main/install.sh";
-const GITHUB_INSTALL_SCRIPT: &str =
-    "https://github.com/raemote/raemote_cli/raw/main/install.sh";
+const GITHUB_INSTALL_SCRIPT: &str = "https://github.com/raemote/raemote_cli/raw/main/install.sh";
 
 /// The version of the binary that is currently running.
 pub fn current_version() -> &'static str {
@@ -166,16 +163,15 @@ pub fn save_cache(path: &Path, cache: &UpdateCheckCache) -> Result<()> {
     std::fs::write(&tmp, serde_json::to_vec_pretty(cache)?)
         .with_context(|| format!("failed to write {}", tmp.display()))?;
     crate::identity::restrict(&tmp, 0o600);
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("failed to replace {}", path.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
     Ok(())
 }
 
 /// Whether the daily check is due.
 pub fn is_due(cache: &UpdateCheckCache, now_unix: u64) -> bool {
-    cache.checked_at_unix.is_none_or(|checked| {
-        now_unix.saturating_sub(checked) >= CHECK_INTERVAL_SECS
-    })
+    cache
+        .checked_at_unix
+        .is_none_or(|checked| now_unix.saturating_sub(checked) >= CHECK_INTERVAL_SECS)
 }
 
 /// Record a successful check. A fresh check clears the notification marker so
@@ -188,9 +184,8 @@ pub fn record_success(cache: &mut UpdateCheckCache, latest: &str, now_unix: u64)
 
 /// Record a failed check, retrying after [`RETRY_AFTER_FAILURE_SECS`].
 pub fn record_failure(cache: &mut UpdateCheckCache, now_unix: u64) {
-    cache.checked_at_unix = Some(
-        now_unix.saturating_sub(CHECK_INTERVAL_SECS - RETRY_AFTER_FAILURE_SECS),
-    );
+    cache.checked_at_unix =
+        Some(now_unix.saturating_sub(CHECK_INTERVAL_SECS - RETRY_AFTER_FAILURE_SECS));
 }
 
 /// Remember that this version has been shown to the user.
@@ -252,7 +247,10 @@ pub async fn download_install_script(source: &str, dest: &Path) -> Result<String
             Err(err) => errors.push(format!("{url}: {err}")),
         }
     }
-    anyhow::bail!("could not download the installer:\n  {}", errors.join("\n  "))
+    anyhow::bail!(
+        "could not download the installer:\n  {}",
+        errors.join("\n  ")
+    )
 }
 
 fn install_script_urls(source: &str) -> Result<&'static [&'static str]> {

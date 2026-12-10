@@ -93,7 +93,10 @@ impl Origin {
         let s = s.trim();
         let (host, port) = if let Some(rest) = s.strip_prefix('[') {
             let (host, rest) = rest.split_once(']')?;
-            (host.to_string(), rest.strip_prefix(':')?.parse::<u16>().ok()?)
+            (
+                host.to_string(),
+                rest.strip_prefix(':')?.parse::<u16>().ok()?,
+            )
         } else {
             let (host, port) = s.rsplit_once(':')?;
             (host.to_string(), port.parse::<u16>().ok()?)
@@ -130,7 +133,10 @@ mod tests {
 
     #[test]
     fn authority_brackets_ipv6() {
-        assert_eq!(Origin::http("127.0.0.1", 3000).authority(), "127.0.0.1:3000");
+        assert_eq!(
+            Origin::http("127.0.0.1", 3000).authority(),
+            "127.0.0.1:3000"
+        );
         assert_eq!(Origin::http("::1", 3000).authority(), "[::1]:3000");
     }
 

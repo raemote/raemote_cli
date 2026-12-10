@@ -46,7 +46,8 @@ pub fn parse_table(table: &str, ipv6: bool) -> Vec<SocketAddr> {
         if fields.get(3) != Some(&STATE_LISTEN) {
             continue;
         }
-        let Some((addr_hex, port_hex)) = fields.get(1).and_then(|local| local.split_once(':')) else {
+        let Some((addr_hex, port_hex)) = fields.get(1).and_then(|local| local.split_once(':'))
+        else {
             continue;
         };
         let Ok(port) = u16::from_str_radix(port_hex, 16) else {
@@ -118,10 +119,7 @@ mod tests {
 ";
         assert_eq!(
             parse_table(table, true),
-            vec![
-                "[::1]:8080".parse().unwrap(),
-                "[::]:443".parse().unwrap(),
-            ]
+            vec!["[::1]:8080".parse().unwrap(), "[::]:443".parse().unwrap(),]
         );
     }
 

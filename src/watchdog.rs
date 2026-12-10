@@ -33,7 +33,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iroh::{Endpoint, EndpointId, Watcher};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{Notify, mpsc};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
@@ -327,7 +327,10 @@ impl fmt::Display for HealReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RelayActorStalled { warnings } => {
-                write!(f, "relay actor stalled ({warnings} dropped-message warning(s))")
+                write!(
+                    f,
+                    "relay actor stalled ({warnings} dropped-message warning(s))"
+                )
             }
             Self::RelayOffline { secs } => write!(f, "no relay connection for {secs}s"),
         }
@@ -704,9 +707,7 @@ mod tests {
             sample(now + Duration::from_secs(20), 2, Some(true), 0),
         );
         let healed_at = now + Duration::from_secs(40);
-        assert!(
-            evaluate(&s, &mut state, sample(healed_at, 3, Some(true), 0)).is_some()
-        );
+        assert!(evaluate(&s, &mut state, sample(healed_at, 3, Some(true), 0)).is_some());
         state.on_healed(healed_at);
 
         // Another burst right away is suppressed by the cooldown...
@@ -730,14 +731,7 @@ mod tests {
         );
         // ...and fires once the cooldown has passed, on the next burst.
         let after_cooldown = healed_at + Duration::from_secs(400);
-        assert!(
-            evaluate(
-                &s,
-                &mut state,
-                sample(after_cooldown, 7, Some(false), 0)
-            )
-            .is_none()
-        );
+        assert!(evaluate(&s, &mut state, sample(after_cooldown, 7, Some(false), 0)).is_none());
         assert!(
             evaluate(
                 &s,

@@ -7,8 +7,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -247,8 +247,7 @@ struct Inner {
 ///
 /// Check `generation` and `revoked` under the same lock, so an expired token
 /// presentation and a concurrent revocation cannot double-spend.
-#[derive(Debug)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct PendingToken {
     token_hex: String,
     expires_at: Instant,
@@ -376,7 +375,11 @@ impl AuthState {
     /// can never let a revoked device keep access; the warning signals that the
     /// change may not survive a restart.
     pub fn revoke(&self, node: EndpointId) -> bool {
-        let (entries, names, scopes): (Vec<String>, HashMap<String, String>, HashMap<String, Scope>) = {
+        let (entries, names, scopes): (
+            Vec<String>,
+            HashMap<String, String>,
+            HashMap<String, Scope>,
+        ) = {
             let mut inner = self.inner.lock().expect("auth state poisoned");
             if !inner.authenticated.remove(&node) {
                 return false;
@@ -396,7 +399,11 @@ impl AuthState {
                 inner.revoked.insert(node, generation);
             }
             (
-                inner.authenticated.iter().map(|id| id.to_string()).collect(),
+                inner
+                    .authenticated
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect(),
                 inner
                     .names
                     .iter()
@@ -582,7 +589,10 @@ impl AuthState {
             .retain(|_, invitation| now < invitation.expires_at);
 
         // 1. The multi-use pairing token (valid until it expires).
-        let active = inner.pending.clone().filter(|pending| now < pending.expires_at);
+        let active = inner
+            .pending
+            .clone()
+            .filter(|pending| now < pending.expires_at);
 
         if let Some(pending) = active.as_ref()
             && constant_time_eq(presented.as_bytes(), pending.token_hex.as_bytes())
@@ -614,7 +624,11 @@ impl AuthState {
         let mut matched = None;
         for (token_hex, invitation) in &inner.invitations {
             if constant_time_eq(presented.as_bytes(), token_hex.as_bytes()) {
-                matched = Some((token_hex.clone(), invitation.created_by, invitation.scope.clone()));
+                matched = Some((
+                    token_hex.clone(),
+                    invitation.created_by,
+                    invitation.scope.clone(),
+                ));
             }
         }
         if let Some((token_hex, created_by, scope)) = matched {
@@ -667,7 +681,11 @@ impl AuthState {
         inner.revoked.remove(&node);
         inner.failed_attempts = 0;
         inner.scopes.insert(node, scope);
-        let entries = inner.authenticated.iter().map(|id| id.to_string()).collect();
+        let entries = inner
+            .authenticated
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
         let scopes = inner
             .scopes
             .iter()
@@ -738,10 +756,7 @@ fn load_authorized(path: &Path) -> HashSet<EndpointId> {
             Ok(id) => {
                 set.insert(id);
             }
-            Err(_) => tracing::warn!(
-                "ignoring invalid node id in {}: {line}",
-                path.display()
-            ),
+            Err(_) => tracing::warn!("ignoring invalid node id in {}: {line}", path.display()),
         }
     }
     set
@@ -775,7 +790,10 @@ fn load_scopes(path: &Path) -> HashMap<EndpointId, Scope> {
             continue;
         }
         let Some((id_part, scope_part)) = line.split_once(char::is_whitespace) else {
-            tracing::warn!("ignoring malformed scope line in {}: {line}", path.display());
+            tracing::warn!(
+                "ignoring malformed scope line in {}: {line}",
+                path.display()
+            );
             continue;
         };
         let Ok(id) = EndpointId::from_str(id_part) else {
@@ -936,11 +954,20 @@ mod tests {
         let state = test_state("multi-use");
         let info = state.mint_token(Duration::from_secs(60));
 
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
         // Same token remains valid for a second node.
-        assert_eq!(state.authenticate(node(2), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(2), &info.token_hex),
+            BindOutcome::Bound
+        );
         // Already-bound node is idempotent even with a wrong token.
-        assert_eq!(state.authenticate(node(1), "nope"), BindOutcome::AlreadyAuthorized);
+        assert_eq!(
+            state.authenticate(node(1), "nope"),
+            BindOutcome::AlreadyAuthorized
+        );
         assert!(state.is_authorized(node(1)));
         assert!(state.is_authorized(node(2)));
         assert!(!state.is_authorized(node(3)));
@@ -953,7 +980,10 @@ mod tests {
         if let Some(pending) = state.inner.lock().unwrap().pending.as_mut() {
             pending.expires_at = Instant::now() - Duration::from_secs(1);
         }
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::NoActiveToken);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::NoActiveToken
+        );
         assert!(!state.is_authorized(node(1)));
     }
 
@@ -962,19 +992,31 @@ mod tests {
         let state = test_state("revoke");
         let info = state.mint_token(Duration::from_secs(60));
 
-        assert_eq!(state.authenticate(node(1), "wrong"), BindOutcome::TokenMismatch);
-        assert_eq!(state.authenticate(node(1), "wrong"), BindOutcome::TokenMismatch);
+        assert_eq!(
+            state.authenticate(node(1), "wrong"),
+            BindOutcome::TokenMismatch
+        );
+        assert_eq!(
+            state.authenticate(node(1), "wrong"),
+            BindOutcome::TokenMismatch
+        );
         // Third failure hits the cap (max_attempts = 3) and revokes.
         assert_eq!(state.authenticate(node(1), "wrong"), BindOutcome::Revoked);
         // Even the correct token is now useless.
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::NoActiveToken);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::NoActiveToken
+        );
         assert!(!state.is_authorized(node(1)));
     }
 
     #[test]
     fn no_active_token_denies() {
         let state = test_state("no-token");
-        assert_eq!(state.authenticate(node(1), "whatever"), BindOutcome::NoActiveToken);
+        assert_eq!(
+            state.authenticate(node(1), "whatever"),
+            BindOutcome::NoActiveToken
+        );
     }
 
     #[test]
@@ -983,15 +1025,24 @@ mod tests {
         let first = state.mint_token(Duration::from_secs(60));
         let second = state.mint_token(Duration::from_secs(60));
         assert_ne!(first.token_hex, second.token_hex);
-        assert_eq!(state.authenticate(node(1), &first.token_hex), BindOutcome::TokenMismatch);
-        assert_eq!(state.authenticate(node(1), &second.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &first.token_hex),
+            BindOutcome::TokenMismatch
+        );
+        assert_eq!(
+            state.authenticate(node(1), &second.token_hex),
+            BindOutcome::Bound
+        );
     }
 
     #[test]
     fn revoke_removes_and_persists() {
         let state = test_state("revoke-persist");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
 
         assert!(state.revoke(node(1)));
         assert!(!state.is_authorized(node(1)));
@@ -1019,7 +1070,10 @@ mod tests {
     fn revoked_device_cannot_reuse_the_old_token_until_a_fresh_mint() {
         let state = test_state("revoke-rebind");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
         assert!(state.revoke(node(1)));
 
         // Revocation is not reversible by the revoked party: the token that
@@ -1035,7 +1089,10 @@ mod tests {
         // A freshly minted token is a new capability; the revoked node may be
         // re-paired deliberately by the owner.
         let fresh = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &fresh.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &fresh.token_hex),
+            BindOutcome::Bound
+        );
         assert!(state.is_authorized(node(1)));
     }
 
@@ -1043,20 +1100,36 @@ mod tests {
     fn other_paired_devices_survive_one_device_revocation_during_paring() {
         let state = test_state("revoke-rebind-multi");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
-        assert_eq!(state.authenticate(node(2), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
+        assert_eq!(
+            state.authenticate(node(2), &info.token_hex),
+            BindOutcome::Bound
+        );
         assert!(state.revoke(node(1)));
         // The same token generation stays live and solely node(1)'s re-bind is
         // denied; other nodes may still pair.
-        assert_eq!(state.authenticate(node(3), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(3), &info.token_hex),
+            BindOutcome::Bound
+        );
         assert!(state.is_authorized(node(3)));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::NoActiveToken);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::NoActiveToken
+        );
     }
 
     #[test]
     fn fixed_token_is_used_verbatim() {
         let state = test_state("fixed-token");
-        let info = state.mint_token_with(Duration::from_secs(60), Some("deadbeefdeadbeef"), Scope::All);
+        let info = state.mint_token_with(
+            Duration::from_secs(60),
+            Some("deadbeefdeadbeef"),
+            Scope::All,
+        );
         assert_eq!(info.token_hex, "deadbeefdeadbeef");
         assert_eq!(
             state.authenticate(node(1), "deadbeefdeadbeef"),
@@ -1092,7 +1165,10 @@ mod tests {
 
     #[test]
     fn sanitize_device_name_normalizes() {
-        assert_eq!(sanitize_device_name("  Leo's  iPhone "), Some("Leo's iPhone".into()));
+        assert_eq!(
+            sanitize_device_name("  Leo's  iPhone "),
+            Some("Leo's iPhone".into())
+        );
         assert_eq!(sanitize_device_name("a\nb\tc"), Some("a b c".into()));
         assert_eq!(sanitize_device_name("   "), None);
         assert_eq!(sanitize_device_name(""), None);
@@ -1100,15 +1176,24 @@ mod tests {
         assert_eq!(sanitize_device_name("a\u{0}b"), Some("ab".into()));
         // Length is capped.
         let long = "x".repeat(200);
-        assert_eq!(sanitize_device_name(&long).unwrap().chars().count(), MAX_DEVICE_NAME);
+        assert_eq!(
+            sanitize_device_name(&long).unwrap().chars().count(),
+            MAX_DEVICE_NAME
+        );
     }
 
     #[test]
     fn device_name_round_trips_and_persists() {
         let state = test_state("names-roundtrip");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
-        assert_eq!(state.authenticate(node(2), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
+        assert_eq!(
+            state.authenticate(node(2), &info.token_hex),
+            BindOutcome::Bound
+        );
 
         // Unnamed devices fall back to the default.
         let unnamed = state
@@ -1120,22 +1205,36 @@ mod tests {
 
         state.set_device_name(node(2), "Leo's iPhone").unwrap();
         let infos = state.device_infos();
-        assert!(infos.iter().any(|d| d.node_id == node(2) && d.name == "Leo's iPhone"));
+        assert!(
+            infos
+                .iter()
+                .any(|d| d.node_id == node(2) && d.name == "Leo's iPhone")
+        );
 
         // Persisted and reloaded with the same names.
-        let reloaded =
-            AuthState::load_at(state.store_path.clone(), state.names_path.clone(), state.scopes_path.clone(), 3).unwrap();
-        assert!(reloaded
-            .device_infos()
-            .iter()
-            .any(|d| d.node_id == node(2) && d.name == "Leo's iPhone"));
+        let reloaded = AuthState::load_at(
+            state.store_path.clone(),
+            state.names_path.clone(),
+            state.scopes_path.clone(),
+            3,
+        )
+        .unwrap();
+        assert!(
+            reloaded
+                .device_infos()
+                .iter()
+                .any(|d| d.node_id == node(2) && d.name == "Leo's iPhone")
+        );
     }
 
     #[test]
     fn clearing_a_name_restores_the_default() {
         let state = test_state("names-clear");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
         state.set_device_name(node(1), "Named").unwrap();
         state.set_device_name(node(1), "   ").unwrap();
         assert_eq!(state.device_infos()[0].name, default_device_name(node(1)));
@@ -1151,12 +1250,20 @@ mod tests {
     fn revoke_drops_the_name() {
         let state = test_state("names-revoke");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
         state.set_device_name(node(1), "Gone soon").unwrap();
         assert!(state.revoke(node(1)));
 
-        let reloaded =
-            AuthState::load_at(state.store_path.clone(), state.names_path.clone(), state.scopes_path.clone(), 3).unwrap();
+        let reloaded = AuthState::load_at(
+            state.store_path.clone(),
+            state.names_path.clone(),
+            state.scopes_path.clone(),
+            3,
+        )
+        .unwrap();
         assert!(reloaded.device_infos().is_empty());
     }
 
@@ -1164,14 +1271,25 @@ mod tests {
     fn corrupt_names_file_is_ignored() {
         let state = test_state("names-corrupt");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
         // Corrupt the names file, then reload: trust survives, and only the
         // (display-only) name is lost.
         std::fs::write(&state.names_path, "not = [valid toml").unwrap();
-        let reloaded =
-            AuthState::load_at(state.store_path.clone(), state.names_path.clone(), state.scopes_path.clone(), 3).unwrap();
+        let reloaded = AuthState::load_at(
+            state.store_path.clone(),
+            state.names_path.clone(),
+            state.scopes_path.clone(),
+            3,
+        )
+        .unwrap();
         assert!(reloaded.is_authorized(node(1)));
-        assert_eq!(reloaded.device_infos()[0].name, default_device_name(node(1)));
+        assert_eq!(
+            reloaded.device_infos()[0].name,
+            default_device_name(node(1))
+        );
     }
 
     #[test]
@@ -1179,8 +1297,14 @@ mod tests {
         // Act on one node and make sure the other's trust and name are untouched.
         let state = test_state("device-isolation");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
-        assert_eq!(state.authenticate(node(2), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
+        assert_eq!(
+            state.authenticate(node(2), &info.token_hex),
+            BindOutcome::Bound
+        );
         state.set_device_name(node(1), "Alpha").unwrap();
         state.set_device_name(node(2), "Bravo").unwrap();
 
@@ -1189,7 +1313,11 @@ mod tests {
         assert!(!state.is_authorized(node(1)));
         assert!(state.is_authorized(node(2)));
         let infos = state.device_infos();
-        assert!(infos.iter().any(|d| d.node_id == node(2) && d.name == "Bravo"));
+        assert!(
+            infos
+                .iter()
+                .any(|d| d.node_id == node(2) && d.name == "Bravo")
+        );
         assert!(!infos.iter().any(|d| d.node_id == node(1)));
     }
 
@@ -1218,7 +1346,10 @@ mod tests {
     fn invitation_survives_a_rescan_by_an_authorized_device() {
         let state = test_state("invite-existing");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
 
         let invite = state
             .mint_invitation(Duration::from_secs(60), node(1), 3, Scope::All)
@@ -1240,14 +1371,7 @@ mod tests {
         let invite = state
             .mint_invitation(Duration::from_secs(60), node(9), 3, Scope::All)
             .unwrap();
-        if let Some(invitation) = state
-            .inner
-            .lock()
-            .unwrap()
-            .invitations
-            .values_mut()
-            .next()
-        {
+        if let Some(invitation) = state.inner.lock().unwrap().invitations.values_mut().next() {
             invitation.expires_at = Instant::now() - Duration::from_secs(1);
         }
         assert_eq!(
@@ -1260,9 +1384,21 @@ mod tests {
     #[test]
     fn outstanding_invitations_are_bounded() {
         let state = test_state("invite-bound");
-        assert!(state.mint_invitation(Duration::from_secs(60), node(9), 2, Scope::All).is_ok());
-        assert!(state.mint_invitation(Duration::from_secs(60), node(9), 2, Scope::All).is_ok());
-        assert!(state.mint_invitation(Duration::from_secs(60), node(9), 2, Scope::All).is_err());
+        assert!(
+            state
+                .mint_invitation(Duration::from_secs(60), node(9), 2, Scope::All)
+                .is_ok()
+        );
+        assert!(
+            state
+                .mint_invitation(Duration::from_secs(60), node(9), 2, Scope::All)
+                .is_ok()
+        );
+        assert!(
+            state
+                .mint_invitation(Duration::from_secs(60), node(9), 2, Scope::All)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1332,7 +1468,10 @@ mod tests {
     fn token_scope_is_granted_at_bind() {
         let state = test_state("token-scope");
         let info = state.mint_token_with(Duration::from_secs(60), None, ports_scope(&[3000]));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
 
         assert_eq!(state.scope_for(node(1)), ports_scope(&[3000]));
         assert!(state.can_access_port(node(1), 3000));
@@ -1344,7 +1483,10 @@ mod tests {
         let state = test_state("invite-scope");
         // A full-access inviter mints a restricted invitation.
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
         let invite = state
             .mint_invitation(Duration::from_secs(60), node(1), 3, ports_scope(&[8080]))
             .unwrap();
@@ -1364,12 +1506,18 @@ mod tests {
     fn repairing_with_a_different_token_does_not_change_scope() {
         let state = test_state("repair-scope");
         let restricted = state.mint_token_with(Duration::from_secs(60), None, ports_scope(&[3000]));
-        assert_eq!(state.authenticate(node(1), &restricted.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &restricted.token_hex),
+            BindOutcome::Bound
+        );
 
         // The device re-pairs with a full-access token: AlreadyAuthorized, and
         // the original (narrower) scope is kept. There is no self-escalation.
         let full = state.mint_token_with(Duration::from_secs(60), None, Scope::All);
-        assert_eq!(state.authenticate(node(1), &full.token_hex), BindOutcome::AlreadyAuthorized);
+        assert_eq!(
+            state.authenticate(node(1), &full.token_hex),
+            BindOutcome::AlreadyAuthorized
+        );
         assert_eq!(state.scope_for(node(1)), ports_scope(&[3000]));
     }
 
@@ -1377,7 +1525,10 @@ mod tests {
     fn set_scope_changes_and_persists() {
         let state = test_state("set-scope");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
 
         // Starts full.
         assert_eq!(state.scope_for(node(1)), Scope::All);
@@ -1413,7 +1564,10 @@ mod tests {
     fn revoke_removes_the_scope() {
         let state = test_state("revoke-scope");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
         state.set_scope(node(1), ports_scope(&[3000])).unwrap();
         assert!(state.revoke(node(1)));
 
@@ -1428,26 +1582,31 @@ mod tests {
         )
         .unwrap();
         assert!(!reloaded.is_authorized(node(1)));
-        assert!(!reloaded
-            .scopes_path
-            .exists()
-            || std::fs::read_to_string(&reloaded.scopes_path)
-                .unwrap()
-                .lines()
-                .all(|l| !l.starts_with(&node(1).to_string())));
+        assert!(
+            !reloaded.scopes_path.exists()
+                || std::fs::read_to_string(&reloaded.scopes_path)
+                    .unwrap()
+                    .lines()
+                    .all(|l| !l.starts_with(&node(1).to_string()))
+        );
     }
 
     #[test]
     fn corrupt_scope_line_fails_closed() {
         let state = test_state("scope-corrupt");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
         state.set_scope(node(1), ports_scope(&[3000])).unwrap();
 
         // Corrupt the scope line for node(1), then reload.
         let content = std::fs::read_to_string(&state.scopes_path).unwrap();
-        let corrupted = content
-            .replace(&format!("{} ", node(1)), &format!("{} not-a-scope", node(1)));
+        let corrupted = content.replace(
+            &format!("{} ", node(1)),
+            &format!("{} not-a-scope", node(1)),
+        );
         std::fs::write(&state.scopes_path, corrupted).unwrap();
 
         let reloaded = AuthState::load_at(
@@ -1467,8 +1626,14 @@ mod tests {
     fn two_devices_with_different_scopes_are_isolated() {
         let state = test_state("scope-isolation");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
-        assert_eq!(state.authenticate(node(2), &info.token_hex), BindOutcome::Bound);
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
+        assert_eq!(
+            state.authenticate(node(2), &info.token_hex),
+            BindOutcome::Bound
+        );
 
         state.set_scope(node(1), ports_scope(&[3000])).unwrap();
         state.set_scope(node(2), ports_scope(&[8080])).unwrap();
@@ -1496,9 +1661,17 @@ mod tests {
     fn scope_roundtrips_through_the_store_file() {
         let state = test_state("scope-roundtrip");
         let info = state.mint_token(Duration::from_secs(60));
-        assert_eq!(state.authenticate(node(1), &info.token_hex), BindOutcome::Bound);
-        assert_eq!(state.authenticate(node(2), &info.token_hex), BindOutcome::Bound);
-        state.set_scope(node(1), ports_scope(&[3000, 8080])).unwrap();
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
+        assert_eq!(
+            state.authenticate(node(2), &info.token_hex),
+            BindOutcome::Bound
+        );
+        state
+            .set_scope(node(1), ports_scope(&[3000, 8080]))
+            .unwrap();
         state.set_scope(node(2), Scope::All).unwrap();
 
         let reloaded = AuthState::load_at(

@@ -254,7 +254,10 @@ pub fn status() -> Result<()> {
         // Extract key info
         for line in stdout.lines() {
             let line = line.trim();
-            if line.starts_with("pid =") || line.starts_with("state =") || line.starts_with("last exit status =") {
+            if line.starts_with("pid =")
+                || line.starts_with("state =")
+                || line.starts_with("last exit status =")
+            {
                 println!("{line}");
             }
         }

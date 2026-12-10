@@ -56,8 +56,9 @@ pub fn acquire_at(path: &Path) -> Result<Option<InstanceLock>> {
             }))
         }
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(err)) => Err(anyhow::Error::from(err)
-            .context(format!("failed to lock {}", path.display()))),
+        Err(TryLockError::Error(err)) => {
+            Err(anyhow::Error::from(err).context(format!("failed to lock {}", path.display())))
+        }
     }
 }
 
