@@ -348,9 +348,14 @@ pub fn encrypt_with_nonce(
         .map_err(|_| anyhow::anyhow!("AES-GCM encryption failed"))
 }
 
-/// Encrypt one notification with a fresh random nonce.
+/// Encrypt one notification using the nonce already bound into the AAD.
+///
+/// The nonce is part of the authenticated data and is sent to the phone in the
+/// envelope. Generating a second random nonce here would encrypt with a value
+/// the receiver never sees, so every notification would fail authentication.
 pub fn encrypt(key: &[u8; 32], aad: &EnvelopeAad<'_>, plaintext: &Plaintext) -> Result<Vec<u8>> {
-    encrypt_with_nonce(key, &rand::random::<[u8; 12]>(), aad, plaintext)
+    let nonce = decode_nonce(aad.nonce)?;
+    encrypt_with_nonce(key, &nonce, aad, plaintext)
 }
 
 /// Decrypt one notification, verifying the associated data and tag.
@@ -506,6 +511,13 @@ mod tests {
         let mut wrong = aad();
         wrong.device_id = "00000000-0000-0000-0000-000000000000";
         assert!(decrypt(&key_bytes, &wrong, &ct).is_err());
+    }
+
+    #[test]
+    fn encrypt_uses_the_nonce_bound_into_the_aad() {
+        let key_bytes: [u8; 32] = decode_lower_hex(KEY_HEX).unwrap().try_into().unwrap();
+        let ct = encrypt(&key_bytes, &aad(), &plaintext()).unwrap();
+        assert_eq!(decrypt(&key_bytes, &aad(), &ct).unwrap(), plaintext());
     }
 
     #[test]

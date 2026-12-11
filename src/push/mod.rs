@@ -554,7 +554,12 @@ impl PushService {
             None => new_message_id(),
         };
         let nonce = new_nonce();
-        let node = request.node.to_string();
+        // The envelope's node field is the server that authored the message:
+        // the relay copies its authenticated server node into the APNs payload,
+        // and the phone binds that same value into the AES-GCM AAD. Using the
+        // target phone's node id here makes every notification fail
+        // authentication on the phone.
+        let node = self.node_id.to_string();
         let aad = EnvelopeAad {
             id: &id,
             node: &node,
