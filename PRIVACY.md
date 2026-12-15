@@ -1,51 +1,82 @@
 # Privacy Policy
 
-Raemote is built to keep your data on your own devices. This policy describes
-what the Raemote Connector app (the **app**) and the Raemote server (the
-**server**) do with your information.
+This policy covers the Raemote Connector app and the Raemote server
+(`raemote` / `raemoted`).
 
 ## The short version
 
-- No accounts, no sign-in, no advertising, no third-party analytics.
-- We do not collect, transmit, or sell your personal data.
-- Your apps, your pairing, and your settings stay on your own devices.
+- The core product works without an account or sign-in.
+- No advertising, analytics, or tracking.
+- Your apps, pairing, and settings stay on your devices.
+- Optional push notifications and subscriptions contact Raemote services with
+  only the data described below.
 
-## What is stored, and where
+## On your computer
 
-**On your computer (the server)** — under `~/.raemote/`:
+Under `~/.raemote/`:
 
-- a private key that identifies the server (`secret.key`);
-- the identities of the devices you paired (`authorized_nodes`);
-- your configuration (`config.toml`) and rotating logs.
+- `secret.key` — the server's private identity key;
+- `authorized_nodes` and `device_scopes` — paired device identities and their
+  app access;
+- `config.toml` — settings, including an optional push relay token and server
+  credential when push is enabled;
+- logs and update-check cache.
 
-**On your phone (the app):**
+These stay on your machine.
 
-- the identities of the servers you paired with;
-- web data (cookies, local storage) for apps you open, stored by iOS in the
-  app's own container so your logins survive.
+## On your phone
 
-None of this is sent to us.
+In the app's container and Keychain:
 
-## What goes over the network
+- the device's iroh private key in the Keychain, marked device-only;
+- paired servers (node ids, names, cached app lists);
+- per-app state: local proxy port, optional launch path, cached icons;
+- web data (cookies, local storage) kept by iOS so logins survive;
+- optional SSH keys in the Keychain, and recent SSH destinations;
+- optional push settings and notification encryption keys;
+- if you use push or a subscription, an anonymous account id and verifier in
+  the Keychain.
 
-- Traffic between the app and the server is end-to-end encrypted.
-- When a direct connection isn't possible, a relay forwards the traffic. A relay
-  can see connection metadata (endpoints and timing) but not the encrypted
-  contents.
-- Pairing uses a short-lived token; the server is identified by its public key.
+## Optional push notifications
+
+Push is off by default. When enabled:
+
+- The app registers an APNs device token with the configured push relay. The
+  hosted relay stores it encrypted at rest.
+- Your server sends encrypted notification payloads to that relay, which
+  forwards them to APNs and the phone. The relay and APNs see routing metadata
+  (device/message ids, timestamps, sizes), not the title, body, or tap target.
+- The hosted relay stores an anonymous account id, plan snapshot, server
+  credential hash, and device registration so it can enforce quotas.
+- A self-hosted relay is operated by you under your own policy.
+
+## Purchases and plans
+
+App Store purchases are processed by Apple. To verify a subscription and
+activate a plan, the app creates an anonymous account id on the device and
+sends it with the App Store signed transaction to Raemote's entitlement
+service. It does not receive your Apple ID or payment details. The resulting
+plan snapshot is shared with the push relay.
+
+## Network traffic
+
+- Traffic between the app and your server is end-to-end encrypted over iroh.
+- When a direct path is unavailable, an iroh relay forwards encrypted packets
+  and can see connection metadata (endpoints, timing, size), not contents.
+- Update checks contact GitHub or Gitee at most once a day for the latest
+  release version.
+- Push notifications use the configured push relay and Apple's APNs.
 
 ## Third parties
 
-- The app and server send nothing to analytics, advertising, or tracking
-  services.
-- Connectivity uses the iroh relay and discovery infrastructure, currently
-  operated by [n0](https://www.iroh.computer/); it is subject to their terms and
-  is not controlled by Raemote.
+- **iroh** — relay and discovery infrastructure operated by
+  [n0](https://www.iroh.computer/), subject to their terms.
+- **Apple** — APNs, StoreKit, the Keychain, and Safari/the web view.
+- **GitHub / Gitee** — release downloads and update checks.
 
 ## Children and sensitive data
 
-Raemote is a self-hosted tool: you choose what to expose through it. Do not use
-it to expose data you are not allowed to access.
+Raemote is a self-hosted tool: you choose what to expose through it.
 
 ## Changes
 

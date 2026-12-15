@@ -14,14 +14,11 @@ the same apps from any computer. No account, no VPN, no port forwarding: the
 connection is end-to-end encrypted and goes direct when it can, otherwise
 through a public relay.
 
-On the same LAN, raemoted publishes its iroh endpoint through iroh's mDNS
-local-address lookup (_irohv1._udp). Clients then have a direct path from the
-first dial instead of waiting for relay or public DNS discovery — useful when
-the internet path is slow or blocked. The iOS app consumes the same Bonjour
-records through the system resolver, so iOS asks for Local Network permission
-the first time it opens a paired server.
+On the same LAN, `raemoted` advertises its iroh endpoint over Bonjour
+(`_irohv1._udp`), so clients can connect directly without waiting for relay or
+public DNS discovery. iOS asks for Local Network permission on first use.
 
-Think of this as an encrypted, p2p connected and super easy to setup reverse proxy.
+Think of this as an encrypted, p2p, zero-config reverse proxy.
 
 <a href="https://testflight.apple.com/join/3AQeWyUR"><img src="https://github.com/raemote/raemote_cli/raw/main/testflight_badge.svg" alt="Available on TestFlight" height="64"></a>
 
@@ -40,21 +37,16 @@ installer then prefers the Gitee release):
 curl -fsSL https://gitee.com/pppkin/raemote_cli/raw/main/install.sh | sh
 ```
 
-It installs `raemote` and `raemoted` into `~/.local/bin` and starts a background service.
-Prefer to read it first? Download `install.sh`, then `sh install.sh`. Flags
-include `--no-service`, `--bin-dir <dir>` and `--proxy <url>`.
-Re-running it upgrades in place. The new binaries are written first; the
-running daemon keeps serving until no device is connected, then restarts onto
-them. An upgrade started from a `raemote ssh` session therefore does not cut
-that session in half: the installer returns immediately, and the daemon switches
-versions when you log out (or after `RAEMOTE_ACTIVATE_GRACE_SECS`, default
-900 s). `--restart-now` restarts immediately instead. The previous binaries
-are kept in `~/.raemote/previous-bin` and restored automatically if the new
-daemon fails to start. Identity and paired devices are preserved.
+It installs `raemote` and `raemoted` into `~/.local/bin` and starts a background
+service. Flags include `--no-service`, `--bin-dir <dir>`, and `--proxy <url>`.
+Re-running upgrades in place: the new binaries are written first, and the daemon
+switches to them when live sessions end (or immediately with `--restart-now`).
+An upgrade started inside `raemote ssh` therefore keeps that session alive. The
+previous binaries are kept in `~/.raemote/previous-bin` and restored if the new
+daemon fails to start; identity and paired devices are preserved.
 
-While an update is waiting to activate, `raemote status` shows the running and
-installed versions. `raemote service restart` applies it immediately; check
-`~/.raemote/update.log` if a deferred upgrade does not complete.
+While an update is waiting, `raemote status` shows both versions and
+`raemote service restart` applies it immediately.
 
 ## Update
 
@@ -64,21 +56,14 @@ raemote update --check   # print the current and latest versions
 raemote update --check --json
 ```
 
-`raemote update` fetches the official installer, runs it against the directory
-containing the running `raemote`, and otherwise behaves exactly like the
-one-liner (checksum verification, deferred restart, rollback on failure). It
-is a no-op when the installed version is already latest; pass `--tag` to pin a
-specific release or `--restart-now` to drop live sessions immediately.
+`raemote update` downloads the official installer and runs it against the
+directory of the running binary. It verifies checksums, uses the same deferred
+restart and rollback behavior, and is a no-op when already current. `--tag`
+pins a release; `--restart-now` drops live sessions. `--no-confirm` skips the
+confirmation required when updating a directory outside `~/.local/bin`.
 
-If the running binary is **not** in the installer's default `~/.local/bin`,
-`raemote update` first checks that the directory is writable, then asks before
-updating it. `--no-confirm` skips the question for scripting; a non-interactive
-shell without that flag refuses rather than guessing.
-
-The CLI checks for a new release automatically at most once a day. The notice
-goes to stderr, so `--json` output stays clean. Set
-`RAEMOTE_NO_UPDATE_CHECK=1` to disable it (the installer sets this for its own
-internal calls).
+The CLI prints a one-line update hint to stderr at most once a day; set
+`RAEMOTE_NO_UPDATE_CHECK=1` to disable it.
 
 ## Pair
 
@@ -152,17 +137,17 @@ raemote ssh 'leo@mymachine_1'        # same nickname/prefix history as connect
 This starts your system's `ssh` client against a temporary loopback port, so
 password prompts, SSH keys, ssh-agent and host handling all behave as usual —
 only the network hop is different. Pair this machine first with
-`raemote connect '<link from raemote pair>'`. The paired iOS app shows a
-dedicated **SSH Shell** button on the server screen too. Its **SSH Public Key**
-screen generates a Secure Enclave-backed ECDSA P-256 key and exports the
-OpenSSH public half; add that line to the target account's
-`~/.ssh/authorized_keys` using an existing shell or console. The app then uses
-the key for SSH and keeps password login as a fallback.
+`raemote connect '<link from raemote pair>'`. The paired iOS app also has an
+**SSH Shell** button and an **SSH Public Key** screen. On first use you pick the
+key type: ML-DSA-44 + Ed25519 is listed first and recommended (not creatable
+yet), followed by ECDSA P-256, Ed25519, and ECDSA P-384; a classic key requires
+confirmation. Export the public half to the target account's
+`~/.ssh/authorized_keys`; the app uses it first and keeps password login as a
+fallback.
 
-If the tunnel drops mid-session, the full-screen app inside it cannot switch off
-the terminal modes it enabled, which is why a dead SSH session often leaves a
-prompt that turns mouse movement into text. `raemote ssh` resets those modes
-when its `ssh` client exits abnormally, so the prompt keeps working.
+If a tunnel drops mid-session, a full-screen app cannot restore the terminal
+modes it enabled, leaving mouse/paste escape sequences at the prompt.
+`raemote ssh` resets them when its `ssh` child exits non-zero.
 
 A fresh tunnel always starts on a relay and only upgrades to a direct path about
 a second later, so `raemote ssh` says which path the session starts on:
@@ -195,57 +180,36 @@ scp -o ProxyCommand="raemote ssh --proxy <server-node-id>" \
 The server needs no change: `raemoted` already carries raw SSH bytes.
 
 SSH is opt-in and all-or-nothing: every paired device can reach `sshd`, and
-per-app port allowlists do **not** restrict it. Only enable it for servers whose
-paired devices you trust with a shell.
+per-app port allowlists do **not** restrict it.
 
-If the iOS app's key login is rejected while `raemote ssh` works, check
-`AuthenticationMethods`: a **comma means all** methods are required
-(`publickey,password`), while a **space means any one** (`publickey
-password`). The iOS app can offer a key or a password, not both at once, so
-use key-only authentication for passwordless servers.
+If iOS key login is rejected while `raemote ssh` works, check
+`AuthenticationMethods`: a comma means all methods are required
+(`publickey,password`), while a space means any one (`publickey password`).
+The iOS app offers a key or a password, not both, so use key-only for
+passwordless servers.
 
 ## Push notifications
 
-Push is **opt-in** and currently supports a paired **iOS** client only. The
-server encrypts the title, body, and tap target with the phone's per-pairing
-AES-256-GCM key before sending anything. The relay sees routing metadata and
-ciphertext, never the notification content; APNs carries the same ciphertext to
-the phone, and the iOS Notification Service Extension decrypts it locally.
+Push is opt-in and currently supports a paired **iOS** client. `raemoted`
+encrypts the title, body, and tap target with the phone's per-pairing
+AES-256-GCM key; the relay sees routing metadata and ciphertext, never the
+content. The public relay lives in
+[`raemote_push_relay`](https://github.com/raemote/raemote_push_relay) and can be
+self-hosted; it is not required to build or run `raemote_cli`.
 
-The public push relay lives in
-[`raemote_push_relay`](https://github.com/raemote/raemote_push_relay). It is the
-self-hosting entry point and is not required to build or run `raemote_cli`.
-The hosted entitlement service (App Store verification, plans, refunds) is
-private and is not needed by a self-hoster.
-
-1. Clone the public relay repository and start it locally (no Apple
-   account needed for the mock path):
-
-   ```sh
-   git clone https://github.com/raemote/raemote_push_relay.git
-   cd raemote_push_relay
-   cargo run -p raemote-push-relay -- \
-     --listen 127.0.0.1:8787 \
-     --database ./dev.sqlite \
-     --mock-apns ./dev-apns.jsonl \
-     --apns-topic top.raemote.connector \
-     --admin-token dev-admin-token-at-least-16 \
-     --dev-server-node <server-node-id> \
-     --dev-server-token dev-token-at-least-16
-   ```
-
-2. Point `raemoted` at it, then reload:
+1. Start the public relay or the mock path from its README, then point the
+   daemon at it:
 
    ```sh
    raemote config set push.relay_url http://127.0.0.1:8787
-   raemote config set push.server_token dev-token-at-least-16
+   raemote config set push.server_token <server-token>
    raemote config set push.server_id 00000000-0000-4000-8000-000000000002
    raemote config set push.allow_insecure_loopback true
    raemote config set push.enabled true
    raemote reload
    ```
 
-3. Register the phone through the app, then send:
+2. Register the phone in the app, then send:
 
    ```sh
    raemote notify "<phone-node-id|name>" --title "Build finished" --content "All green"
@@ -254,28 +218,18 @@ private and is not needed by a self-hoster.
      --app my-app --path /dashboard
    ```
 
-   `--dry-run` encrypts and validates without contacting the relay. `--id` reuses
-   a message id after a failed attempt so a retry cannot double-send. `--private`
-   hides the preview on the lock screen.
+   `--dry-run` validates and encrypts without contacting the relay. `--id`
+   reuses a message id after a failed attempt. `--private` hides the preview on
+   the lock screen.
 
-`raemote status` shows the cached plan (`free` or `pro`), the effective
-daily push limit, and the last entitlement-refresh error. The relay remains the
-source of truth and enforces quota on every request; the local cache is only for
-diagnostics. The relay operator/development guide is in
-[`raemote_push_relay/crates/raemote-push-relay/README.md`](https://github.com/raemote/raemote_push_relay/tree/main/crates/raemote-push-relay).
+`raemote status` shows the cached plan (`free` or `pro`), its daily push limit,
+and the last refresh error. The relay enforces quota on every request; the local
+snapshot is diagnostic only. The iOS app offers Raemote Pro (more daily
+notifications and more devices/servers); self-hosted operators set plans
+through the relay's admin CLI or API.
 
-In the hosted self-serve iOS flow, the phone does not need to reach the relay
-directly to enroll the server. It asks the paired daemon for a node-possession
-proof (`POST /_hub/push/enroll`), sends that proof plus the invisible account
-verifier to the private entitlement service for a server-scoped token, and
-installs the token back over iroh (`PUT /_hub/push/credential`). The daemon then
-owns the token in `config.toml`; the token is scoped to one account and one
-node, and cannot purchase, manage the
-account, or issue another server credential.
-
-Push is deliberately separate from SSH and web-app access. Core SSH, app
-tunnelling, and encryption stay free; the paid plan in v1 is only a larger push
-quota and more registered devices/servers.
+Push is separate from SSH and app access: core tunnelling, SSH, and encryption
+stay free; the paid plan only increases push/device/server limits.
 
 ## Commands
 
@@ -307,33 +261,25 @@ raemote stop | start | restart
   permanent. An app must answer `GET /` like a web page — `raemote discover
   --verbose` lists every listener that was skipped and why.
 - **Per-device access**: by default a paired device reaches every app. Mint a
-  restricted pairing link with `raemote pair --ports 3000,8080`, or narrow an
-  already-paired device with `raemote devices access <node-id> --ports …`
-  (`--all` restores full access). Restricted devices only *see* the apps in
-  their allowlist, and any attempt to open another returns `403`. A paired
-  device's **Invite Device…** link can only ever grant a subset of what that
-  device already has — it can never widen access, so sharing on to a friend
-  stays within your original grant. To make restriction the default for every
-  link this server mints, set `bind.allow_ports = [3000, 8080]` in config
-  (`raemote config set bind.allow_ports 3000,8080` works too); a per-link
-  `raemote pair --ports`/`--all` overrides it, and setting it alongside a
-  pinned `token` keeps that link's restriction across restarts.
+  restricted link with `raemote pair --ports 3000,8080`, or change a paired
+  device with `raemote devices access <node-id> --ports …` (`--all` restores
+  full access). Restricted devices only see their allowlist and get `403`
+  elsewhere. An **Invite Device…** link can only grant a subset of the
+  inviter's access. To make restriction the default for new links, set
+  `bind.allow_ports = [3000, 8080]`; a per-link `--ports`/`--all` overrides it.
 - **SSH forwarding**: off by default; enable with `raemote config set sshd.enabled true`
-  and `raemote reload`. It reaches `127.0.0.1:<sshd.port>` on the server from
-  any paired device. SSH deliberately ignores per-device app port scopes — see
-  [SSH](#ssh) above.
+  and `raemote reload`. It reaches `127.0.0.1:<sshd.port>` and is not limited
+  by per-device app port scopes.
 - **Long-lived pairing link**: pin a token in `~/.raemote/config.toml`
   (`[bind]` → `token = "…64 hex…"`, `token_ttl_secs = 3153600000`) or set
   `RAEMOTE_BIND_TOKEN`, then `raemote pair`. That link is a secret — anyone
   holding it can pair. Use `raemote pair --ttl <secs>` to mint a long-lived
   link without editing config.
-- **Relay security**: the server requires **iroh relay protocol v3** by default,
-  which binds the relay handshake to its URL and blocks cross-relay replay. A
-  custom `network.relay_url` must run iroh-relay 1.6.0 or newer with
-  `relay_urls` configured. Only as a temporary compatibility measure for an
-  older private relay, lower it with
-  `raemote config set network.min_relay_protocol_version v2` and restart.
-  (`v2` keeps the old replay/downgrade exposure; the default remains `v3`.)
+- **Relay security**: the server requires iroh relay protocol v3 by default. A
+  custom `network.relay_url` must run iroh-relay 1.6.0+ with `relay_urls`
+  configured. For an older private relay only, set
+  `network.min_relay_protocol_version v2` and restart (weaker replay/downgrade
+  protection).
 - **Uninstall**: re-run the installer with `--uninstall` (add `--purge` to also
   delete `~/.raemote`, including this server's identity).
 

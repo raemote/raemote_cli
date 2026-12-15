@@ -42,20 +42,16 @@ scripts/lan-http-scan.py --explain 192.168.1.20:3000   # one target, port by por
 scripts/lan-http-scan.py --all-ports           # every port 1-65535, not just common ones
 ```
 
-The default list is 30 common web/dev ports, so a service on an unusual port is
-not reported at all. `--all-ports` probes every port from 1 to 65535: it first
-narrows the network to hosts that answer at all (one probe plus the neighbour
-table), then sweeps them at 1024 parallel connects — roughly 30 s per live host,
-so a whole /24 takes a few minutes. Add `--all` to also see the open ports that
-answered nothing HTTP (printers, discovery services).
+The default list is 30 common web/dev ports. `--all-ports` probes 1–65535: it
+first narrows the network to live hosts (probe plus neighbour table), then
+sweeps at 1024 parallel connects — roughly 30 s per live host. `--all` also
+shows open ports that answered nothing HTTP.
 
-A service you can open in a browser but the scan misses is almost always a
-sleeping Wi-Fi device: the first packet to it takes hundreds of milliseconds, so
-a one-shot 0.35 s connect probe times out. The scan already retries timed-out
-ports on hosts that are awake, with a 3× deadline; `--timeout 1 --retries 2`
-goes further. `--explain <ip>:<port>` tells you exactly which of the two
-happened (`refused` = host answered, nothing listening; `timed out` = no answer;
-`unreachable` = no route), and whether the host is even in the neighbour table.
+A service that opens in a browser but is missed is usually on a sleeping Wi-Fi
+host where the first packet takes hundreds of milliseconds. The scan retries
+timed-out ports on awake hosts with a 3× deadline; `--timeout 1 --retries 2`
+goes further. `--explain <ip>:<port>` reports `refused`, `timed out`, or
+`unreachable`, plus neighbour-table membership.
 
 Open one of the printed URLs **on the device that can't connect**:
 
@@ -72,25 +68,23 @@ plus one `GET /` per open port. On macOS 15+ your terminal needs *System Setting
 
 ## It worked before and now nothing connects
 
-The daemon heals its own network endpoint, so first check whether it had to:
-`raemote status` shows `relay state` and `<n> rebuild(s), last <reason> at
-<when>`; `raemote doctor` repeats both checks.
+The daemon heals its own network endpoint. `raemote status` shows `relay state`
+and `<n> rebuild(s), last <reason> at <when>`; `raemote doctor` repeats the
+checks.
 
-If the log has long runs of
+If the log repeats
 
 ```
 WARN iroh::socket::transports::relay: dropping message for relay actor, channel is full
 ```
 
-every 20–25 seconds, the relay task inside the networking library wedged. That
-is what the watchdog is for: it rebuilds the endpoint (same pairing, same
-devices) after a few of those warnings, or after 15 minutes without any relay.
-A rebuild is invisible to a phone that is already connected — it waits for the
-device to leave first — and a phone that reconnects a moment later reaches the
+every 20–25 seconds, the relay task wedged. The watchdog rebuilds the endpoint
+(same pairing and devices) after a few warnings or 15 minutes without a relay.
+It waits for connected devices to leave first; reconnecting devices reach the
 new endpoint automatically.
 
-If rebuilds keep climbing, the network is the problem, not the daemon: check
-`raemote doctor` for the relay probe under *Restrictive networks* below.
+If rebuilds keep climbing, check the network and `raemote doctor`'s relay probe
+under *Restrictive networks* below.
 
 ## No apps appear
 
@@ -101,12 +95,10 @@ If rebuilds keep climbing, the network is the problem, not the daemon: check
 - Ask why: `raemote discover --verbose` lists every listening socket that was
   *not* exposed and the reason (denylisted port or process, a specific-address
   bind, a page with no title, unreachable, …). That answers most cases at once.
-- Listeners raemote can't map to a process are picked up too: raemote reads the
-  kernel's socket table as well as the process list, so a root-owned `nginx` in
-  front of your app, or a container port-forward (Docker/podman/`pasta`, common
-  with Distrobox and on the Steam Deck), is still discovered — with the page
-  title as its name, since there is no process name to fall back on. Set
-  `discovery.include_unattributed = false` to ignore them again.
+- Listeners raemote can't map to a process are still discovered via the
+  kernel socket table (for example a root-owned `nginx` or a container
+  port-forward). Their name comes from the page title. Set
+  `discovery.include_unattributed = false` to ignore them.
 - A bind to a *specific* address (e.g. `listen 192.168.1.5:8080`) is ignored
   while `discovery.loopback_only` is on (the default). Bind `0.0.0.0`/loopback
   instead, or turn it off: `raemote config set discovery.loopback_only false`.
@@ -162,41 +154,29 @@ raemote restart
 
 ## SSH feels laggy on a local network
 
-A fresh tunnel always starts on a relay: the peer's relay URL arrives from DNS
-immediately, while its LAN address (mDNS) and the hole-punched path show up
-about a second later. `raemote ssh` prints the path it is actually using:
+A fresh tunnel starts on a relay: the relay URL arrives from DNS immediately,
+while the LAN address (mDNS) and hole-punched path appear about a second later.
+`raemote ssh` prints the path it starts on:
 
 ```text
 raemote: SSH over 192.168.3.219:34875 (11 ms)
 raemote: SSH over relay https://aps1-1.relay.n0.iroh.link./ (1200 ms)
 ```
 
-The first line is a direct path — 10–20 ms on a LAN, and interactive SSH feels
-instant. The second means the session started on a relay, where **every
-keystroke pays a relay round trip**; a relay on another continent costs 1–2 s
-per round trip, which is exactly "typing takes several seconds to echo". The
-path normally upgrades to a direct one within a second or two; the line reports
-the start, not the whole session.
+A direct path is 10–20 ms on a LAN. A relay path pays one round trip per
+keystroke; the path usually upgrades within a second or two.
 
-If a session that started fast turns slow later, the tunnel has lost its direct
-path:
+If a session that started fast turns slow, the tunnel lost its direct path:
 
-- `ping` the server's LAN address for a few seconds. Low average with low
-  jitter (a wired gigabit LAN is < 1 ms) is what a direct path should give; a
-  Wi-Fi address that averages tens of milliseconds with peaks in the hundreds
-  will feel bad whichever path is selected.
-- A machine with both Wi-Fi and Ethernet advertises both; iroh picks the better
-  one, but the two can swap as paths prove or fail.
-- Confirm the two machines can reach each other without Raemote at all — see
-  "Check the app directly, without raemote" above; on macOS, mDNS also needs
-  Local Network permission for whichever process runs `raemoted`.
-- If a relay fallback is unavoidable (different networks, restrictive NAT),
-  point both machines at a nearby relay with `network.relay_url` (the same
-  value on both, then `raemote restart`). The relay must be iroh-relay 1.6.0
-  or newer with `relay_urls` configured, because Raemote requires relay
-  protocol v3. If your private relay has not been upgraded yet, set
-  `network.min_relay_protocol_version = "v2"` as a temporary, weaker
-  compatibility fallback (the default is `v3`).
+- `ping` the server's LAN address. Wired LAN should be < 1 ms; high Wi-Fi
+  average or jitter will feel slow on any path.
+- Wi-Fi and Ethernet can both be advertised and may swap as paths change.
+- Confirm the machines can reach each other without Raemote (see above). On
+  macOS, mDNS needs Local Network permission for `raemoted`.
+- On different networks or restrictive NAT, point both machines at a nearby
+  relay with `network.relay_url` (same value on both, then `raemote restart`).
+  The relay needs iroh-relay 1.6.0+ with `relay_urls`; for an older private
+  relay only, set `network.min_relay_protocol_version = "v2"` temporarily.
 
 ## The service doesn't start at login
 
@@ -210,29 +190,19 @@ survives logout; if that failed, run it manually.
 
 ## An update is installed but the daemon is still the old version
 
-This is the deferred upgrade path, not a failure:
-
-```sh
-raemote status
-```
-
-If it shows two versions, the new binaries are on disk and the old daemon is
-still serving because a device is connected (often the `raemote ssh` session
-that started the install). The detached worker restarts it when every device
-disconnects, or after `RAEMOTE_ACTIVATE_GRACE_SECS` (default 900 s). Apply it
-now — this drops live sessions — with:
+`raemote status` showing two versions means the new binaries are on disk and
+the old daemon is still serving because a device is connected. The detached
+worker restarts it when sessions end, or after `RAEMOTE_ACTIVATE_GRACE_SECS`
+(default 900 s). Apply it now (drops live sessions):
 
 ```sh
 raemote service restart
 ```
 
-The worker keeps the previous binaries in `~/.raemote/previous-bin` and restores
-them automatically if the new daemon fails to start. Details are in
-`~/.raemote/update-status.json` and `~/.raemote/update.log`.
-
-Re-running the installer while an update is pending is safe: the newer binaries
-replace the older ones and the waiting worker steps aside, so the newest install
-activates when the sessions end.
+Previous binaries stay in `~/.raemote/previous-bin` and are restored if the new
+daemon fails to start. Details are in `~/.raemote/update-status.json` and
+`~/.raemote/update.log`. Re-running the installer while an update is pending is
+safe.
 
 ## "raemote X is available"
 
@@ -266,28 +236,22 @@ not reachable through Raemote yet; add it manually only if it also serves HTTP.
 
 ## An SSH session dropped and the terminal prints mouse junk
 
-A session that ends without a clean shutdown — Wi-Fi change, laptop sleep, the
-remote daemon restarting — leaves the full-screen app inside it (tmux, an
-editor, an agent TUI) no chance to switch the terminal modes it enabled back
-off. Mouse motion then arrives at your local prompt as escape text such as
-`35;51;35M`, and a paste shows `00~`/`01~` markers. This is how SSH behaves
-everywhere; nothing is still running on either side.
+When a session ends ungracefully (Wi-Fi change, sleep, daemon restart), a
+full-screen app inside it cannot restore the terminal modes it enabled. Mouse
+motion may then arrive as escape text such as `35;51;35M`, and pastes show
+`00~`/`01~`.
 
-`raemote ssh` resets those modes when its `ssh` client exits non-zero, so the
-prompt should be usable again straight away; on that path it also prints
-`raemote: SSH tunnel closed: <reason>` (for example `connection timed out`),
-which is normally the only clue about why the session went away. If you are on an older release, or
-the session was cut some other way, recover the current terminal by hand:
+`raemote ssh` resets those modes when its `ssh` child exits non-zero and prints
+`raemote: SSH tunnel closed: <reason>` on that path. To recover a terminal by
+hand:
 
 ```sh
 printf '\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l'
 ```
 
-`reset` (or Ghostty's *Reset Terminal*) does the same and also clears what the
-dead app left on screen. A session started through `raemote ssh --proxy` has
-`ssh`/`scp` owning the terminal rather than raemote, and those clients do not
-restore these modes, so after such a drop run the `printf` (or `reset`) once by
-hand.
+`reset` (or Ghostty's *Reset Terminal*) also clears the screen. In
+`raemote ssh --proxy` mode, `ssh`/`scp` own the terminal, so run the `printf`
+(or `reset`) after a drop.
 
 ## Getting help
 

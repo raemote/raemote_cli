@@ -1,130 +1,130 @@
 # Testing
 
-Automated tests cover logic that is tedious or unsafe to verify by hand. The
-manual matrix covers what only exists on a real phone, a real network, and a
-real release.
+Automated tests cover logic; the manual matrix covers what only exists on a real
+phone, a real network, and a real release.
 
 ## Automated
 
 Server (from `raemote_cli/`):
 
 ```sh
-cargo test                    # unit tests + doctests
-cargo clippy --all-targets    # lints
-sh scripts/test-install-upgrade.sh   # installer upgrade/detach cases
-sh scripts/test-update-command.sh    # update command + daily hint
+cargo test
+cargo clippy --all-targets
+sh scripts/test-install-upgrade.sh
+sh scripts/test-update-command.sh
 ```
 
 iOS (from `raemote_ios/Raemote Connector/`):
 
 ```sh
-# Build
 xcodebuild -project "Raemote Connector.xcodeproj" -scheme "Raemote Connector" \
   -destination 'generic/platform=iOS Simulator' build
 
-# Tests (pick any available simulator)
 xcodebuild -project "Raemote Connector.xcodeproj" -scheme "Raemote Connector" \
   -destination 'platform=iOS Simulator,name=iPhone 17' test
 ```
 
-Automated coverage focuses on: token minting/expiry/lockout, revocation and
-persistence, the rate/concurrency limiter, IPC framing, probe/title parsing and
-discovery filtering, the error-body shape, log tailing, and the proxy's request
-rewriting and error rendering.
+Server unit tests cover token minting/expiry/lockout, revocation and
+persistence, per-device scopes and invitations, rate/concurrency limiters, IPC,
+discovery filtering and title parsing, proxy rewriting, connector app ports and
+the endpoint watchdog. iOS tests cover proxy request rewriting/auth, invite
+access logic, `OwnedFileDescriptor`, SSH key blobs, and terminal font metrics.
 
 ## Manual matrix
 
-Run this before a release, on a physical phone and a real server. Record the
-result of each row; file anything that fails.
-
-Legend: **ID** · Steps → *Expected*.
+Run this before a release on a physical phone and a real server. Record each
+row; file anything that fails.
 
 ### A. Install and service
 
 | ID | Steps | Expected |
 | --- | --- | --- |
-| A1 | On a clean machine (`HOME=$(mktemp -d)`), run the install one-liner. | Downloads the latest release, verifies the checksum, installs `raemote`/`raemoted`, creates a `0700` config, prints the pairing link + QR. |
-| A2 | `raemote status` after install. | Reports the node id, paired/connected counts, discovery count. |
-| A3 | `raemote doctor`. | All checks pass (exit 0), or warns with a clear next step. |
-| A4 | `raemote service status`; log out and back in. | The service is installed and the daemon is running again after login. |
-| A5 | Re-run the installer over an existing install. | It writes the new binaries first; the node id and paired devices are unchanged; the daemon restarts onto the new version. |
-| A6 | `install.sh --uninstall`; then `--uninstall --purge`. | Binaries and service removed; `--purge` also removes `~/.raemote`. |
-| A7 | Over `raemote ssh`, run `install.sh` (no `--restart-now`). | The SSH session stays alive, the installer exits 0 with `"activation":"deferred"`, `raemote status` shows the old daemon + new binary, and the daemon switches versions after the SSH session ends (or after `RAEMOTE_ACTIVATE_GRACE_SECS`). |
-| A8 | During a deferred update, run `raemote service restart`. | The new daemon starts immediately; the SSH session drops; `raemote status` shows the installed version. |
+| A1 | On a clean machine (`HOME=$(mktemp -d)`), run the install one-liner. | Downloads the latest release, verifies checksums, installs `raemote`/`raemoted`, creates a `0700` config, prints the pairing link + QR. |
+| A2 | `raemote status` then `raemote doctor`. | Reports node id, paired/connected counts, discovery count; checks pass (exit 0) or give a next step. |
+| A3 | `raemote service status`; log out and back in. | Service is installed and the daemon runs again after login. |
+| A4 | Re-run the installer over an existing install. | Node id and paired devices are unchanged; daemon restarts on the new version. |
+| A5 | `install.sh --uninstall`; then `--uninstall --purge`. | Binaries and service removed; `--purge` also removes `~/.raemote`. |
+| A6 | Over `raemote ssh`, run the installer (no `--restart-now`). | Session stays alive; installer exits 0 with `"activation":"deferred"`; daemon switches versions after logout (or grace period). |
+| A7 | During a deferred update, run `raemote service restart`. | New daemon starts immediately; SSH session drops; `status` shows the installed version. |
 
-### B. Pairing and trust
+### B. Pairing, access, and invites
 
 | ID | Steps | Expected |
 | --- | --- | --- |
-| B1 | `raemote pair` → scan with the app. | Apps appear. |
-| B2 | Pair via **Manual Setup** (paste the link). | Succeeds. |
-| B3 | Wait past the TTL, then try the old link. | Rejected; pair again to get a new link. |
-| B4 | Pair a second device while the first keeps working. | Both devices work. |
-| B5 | `raemote devices list`. | Shows every paired device. |
+| B1 | `raemote pair`; scan with the app and also paste the link via **Manual Setup**. | Apps appear. |
+| B2 | Wait past the TTL, then try the old link. | Rejected; mint a new link. |
+| B3 | `raemote pair --ports 3000`; pair a device. | Device sees only port 3000; direct URL to another app returns 403. |
+| B4 | Restricted device invites another device via **Invite Device…** (same access and narrowed). | New device never gets more than the inviter's scope. |
+| B5 | `raemote devices access <id> --ports 3000,8080`, then `--all`. | Access updates immediately; persists across restart. |
+| B6 | `raemote devices list` / `rename <id> "Name"`. | Shows each device's name, node id, and access; app can name itself in About. |
 
 ### C. Revocation
 
 | ID | Steps | Expected |
 | --- | --- | --- |
-| C1 | `raemote devices revoke <node-id>`. | Succeeds; the device disappears from the list. |
-| C2 | Use the revoked device. | It is refused immediately (the app shows a clear reason). |
-| C3 | Restart the daemon (`raemote restart`) and retry the revoked device. | Still refused. |
-| C4 | Re-pair the same device with a fresh `raemote pair`. | Access is restored. |
+| C1 | `raemote devices revoke <node-id>`. | Device disappears from the list. |
+| C2 | Use the revoked device; restart the daemon and retry. | Refused immediately and after restart. |
+| C3 | Re-pair the device with a fresh link. | Access is restored. |
 
-### C2. Per-device access scopes
-
-| ID | Steps | Expected |
-| --- | --- | --- |
-| P1 | `raemote pair --ports 3000` → pair a device with that link. | The device sees only the app on port 3000; the app list omits every other app. |
-| P2 | On the restricted device, open an app whose port is not in its allowlist (e.g. paste its URL, or a stale bookmark). | Refused with a clear "not shared with this device" reason (HTTP 403). |
-| P3 | The restricted device asks to invite another device (app → … → Invite Device…). | The new device is restricted the same way — it never gets more than the inviter had. |
-| P4 | `raemote devices access <node-id> --ports 3000,8080`. | The device immediately sees both apps. |
-| P5 | `raemote devices access <node-id> --all`. | The device sees every app again. |
-| P6 | `raemote devices list`. | Each device shows its access (`all apps`, or the port list). |
-| P7 | `raemote config set bind.allow_ports 3000`, then `raemote pair`. | The new link is restricted to port 3000 by default. |
-| P8 | Pair a restricted device, then `raemote restart`. | The device keeps its restriction (the allowlist is persisted). |
-
-### D. Persistence and recovery
+### D. Connection and persistence
 
 | ID | Steps | Expected |
 | --- | --- | --- |
-| D1 | `raemote restart`. | Devices stay paired; apps stay. |
-| D2 | Reboot the machine. | The service starts; devices stay paired. |
-| D3 | Lock/unlock the phone; background/foreground the app. | The connection recovers without re-pairing. |
-| D4 | Switch Wi-Fi ↔ cellular. | The connection recovers. |
-| D5 | Force-quit the app and reopen. | It reconnects; the last app's session data is intact. |
-| D6 | Put the server to sleep, then wake it. | The app reconnects (possibly after the foreground refresh). |
+| D1 | `raemote restart`; reboot the machine. | Devices stay paired; apps stay; connection recovers. |
+| D2 | Lock/unlock the phone; background/foreground the app. | Reconnects without re-pairing. |
+| D3 | Switch Wi-Fi ↔ cellular; put the server to sleep then wake it. | Reconnects or shows a clear reason. |
+| D4 | Open an app, leave it, reopen it. | Nothing keeps running behind the screen; Safari site data survives for that app's origin. |
+| D5 | Long-press connection status or open Connection Logs. | Only entries for that server (plus global events) appear. |
 
 ### E. Network and relays
 
 | ID | Steps | Expected |
 | --- | --- | --- |
-| E1 | Run the daemon with no outbound proxy on an open network. | A direct connection is established (relay only if needed). |
-| E2 | Block iroh infrastructure, then use `raemote doctor`. | The relay check fails with a hint pointing at the outbound proxy. |
-| E3 | Set `[network] proxy` (or `--proxy`) and restart; retry pairing. | Works through the proxy; `doctor` shows the proxy reachable and skips the direct relay probe. |
-| E4 | Kill the network entirely, then use the app. | A clear reason appears (not a silent hang); it recovers when the network returns. |
+| E1 | Run with no proxy on an open network. | Direct path is established (relay only when needed). |
+| E2 | Block iroh infrastructure, then run `raemote doctor`. | Relay check fails with a hint pointing at the outbound proxy. |
+| E3 | Set `[network] proxy` (or `all_proxy`) and restart. | Works through the proxy; `doctor` shows it reachable. |
+| E4 | Kill the network entirely, then use the app. | Clear reason appears (no silent hang); recovers when network returns. |
 
 ### F. Discovery and apps
 
 | ID | Steps | Expected |
 | --- | --- | --- |
-| F1 | Start a new local web app. | It appears within the rescan interval. |
-| F2 | Tap refresh in the app. | New apps appear immediately. |
-| F3 | Stop an app. | It disappears on the next scan. |
-| F4 | Run a local HTTP proxy (e.g. xray). | It is **not** listed. |
-| F5 | `raemote apps hide <name>` then `raemote apps unhide <host:port>`. | The app disappears and returns; `apps list` is correct immediately. |
-| F6 | `raemote apps add myserver 8080` for an app discovery missed. | It appears as a manual entry and routes. |
-| F7 | Open a heavy app (many assets) in the phone. | It renders and stays stable. |
-| F8 | Open an app whose server is stopped. | A readable error page appears in the web view (not raw JSON). |
+| F1 | Start a new local web app; tap refresh. | It appears without waiting for the scan interval. |
+| F2 | Stop an app. | It disappears on the next scan. |
+| F3 | Run a local HTTP proxy (e.g. xray). | Not listed. |
+| F4 | `raemote apps hide <name>`, then `unhide <host:port>`. | Hides and returns immediately. |
+| F5 | `raemote apps add myserver 8080` for a missed app. | Appears and routes. |
+| F6 | Open an app whose server is stopped. | Readable error page appears (not raw JSON). |
+| F7 | Open an app with heavy assets and a token-gated app with a launch path. | Page renders; relative/absolute assets load; cookie persists. |
 
 ### G. Diagnostics
 
 | ID | Steps | Expected |
 | --- | --- | --- |
-| G1 | `raemote logs -n 50`; `raemote logs --follow`. | Recent activity shows; follow streams (Ctrl-C exits cleanly). |
-| G2 | `raemote doctor --json`. | Valid JSON with an `ok` boolean and a `checks` array. |
-| G3 | Stop the daemon, then `raemote doctor`. | Fails (exit 1) with a "start it" hint. |
-| G4 | `raemote status --json`. | Includes `active_connections`, `relay_urls`, `bound_sockets`. |
+| G1 | `raemote logs -n 50`; `raemote logs --follow`. | Recent activity shows; follow streams; Ctrl-C exits cleanly. |
+| G2 | `raemote doctor --json`. | Valid JSON with `ok` and `checks`. |
+| G3 | Stop the daemon, then run `raemote doctor`. | Fails (exit 1) with a "start it" hint. |
+| G4 | `raemote status --json`. | Includes `active_connections`, `relay_urls`, `bound_sockets`, watchdog fields. |
+
+### H. SSH (optional)
+
+| ID | Steps | Expected |
+| --- | --- | --- |
+| H1 | With `sshd.enabled = false`, open SSH Shell / dial `raemote/ssh/0`. | Not shown; stream closed 503. |
+| H2 | Enable `sshd.enabled`; run `raemote ssh [user@]<id>`. | Starts over relay or LAN and prints the path; password/key/agent work. |
+| H3 | On iOS, open **SSH Public Key**, pick a classic key type and confirm; then log in with the key and with a password. | Confirmation alert appears; exported line works; password fallback works. |
+| H4 | On iOS, change terminal font family and size, open a full-screen app, rotate, show keyboard. | Grid reflows; font reset works; cursor stays above keyboard; session stays connected. |
+| H5 | Kill the SSH tunnel mid-session. | Terminal restores mouse/bracketed-paste/alt-screen/layout modes (non-`--proxy` modes). |
+| H6 | `scp -o ProxyCommand="raemote ssh --proxy <id>" …`. | File transfers with a clean stdout stream. |
+
+### I. Push notifications and Pro (optional)
+
+| ID | Steps | Expected |
+| --- | --- | --- |
+| I1 | `raemote notify` + enable notifications for a paired server in the app. | Device registers; a test notification arrives with no plaintext visible to the relay. |
+| I2 | Disable a server toggle and send again. | Notification does not arrive for that server. |
+| I3 | Subscribe to Pro in App Store sandbox. | App Store sends the server notification; plan updates to Pro and the daily notification quota increases to the Pro tier limit. |
+| I4 | Restore purchases and cancel/renew flow. | Restore is idempotent; plan updates on renewal/expiry; **Delete Raemote Account** removes push account data. |
 
 ## Recorded results
 

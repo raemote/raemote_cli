@@ -1,17 +1,11 @@
 # Security Policy
 
-Raemote runs inside your home and has access to applications on your machine, so
-we take security reports seriously and appreciate responsible disclosure.
+Raemote runs on your own machine and can reach local applications. We welcome
+security reports and prefer private disclosure.
 
 ## Supported versions
 
-The latest released version receives security fixes. Pre-1.0 versions are
-supported on a best-effort basis.
-
-| Version | Supported |
-| --- | --- |
-| 0.1.x (latest) | Yes |
-| older | No |
+The latest release receives security fixes. Older releases are not supported.
 
 ## Reporting a vulnerability
 
@@ -39,7 +33,7 @@ Please include, where possible:
 - Credit in the release notes if you would like it.
 
 We aim to fix confirmed issues before public disclosure and will agree on a
-timeline with you. Please give us reasonable time before disclosing publicly.
+timeline with you.
 
 ## Scope
 
@@ -47,14 +41,14 @@ In scope:
 
 - the `raemote` server (daemon + CLI);
 - the Raemote iOS app;
-- the pairing and device-trust model.
+- the pairing, device-trust, and push notification model.
 
 Out of scope:
 
-- vulnerabilities in the applications Raemote proxies (report those to their
+- vulnerabilities in applications Raemote proxies (report those to their
   authors);
 - issues that require an already-compromised device or root access on the host;
 - denial of service from an attacker who is already a paired device.
 
-See [`docs/threat-model.md`](docs/threat-model.md) for the security model and its
+See [`docs/threat-model.md`](docs/threat-model.md) for the security model and
 known limitations.
