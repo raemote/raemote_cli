@@ -98,7 +98,7 @@ pub struct PlanLimits {
 pub struct Entitlement {
     /// Owning account.
     pub account_id: String,
-    /// `free` or `premium`.
+    /// `free` or `pro`.
     pub plan: String,
     /// `active`, `grace`, `expired`, `refunded`, or `suspended`.
     pub status: String,

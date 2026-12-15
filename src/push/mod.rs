@@ -861,10 +861,10 @@ mod tests {
         let server_id = "22222222-2222-4222-8222-222222222222";
         let response = serde_json::json!({
             "account_id": "11111111-1111-4111-8111-111111111111",
-            "plan": "premium",
+            "plan": "pro",
             "status": "active",
             "valid_until": unix_now() + 3600,
-            "limits": { "push_per_day": 1000, "devices": 10, "servers": 10 }
+            "limits": { "push_per_day": 5000, "devices": 10, "servers": 10 }
         })
         .to_string();
         let expected_path = format!("/v1/servers/{server_id}/entitlement");
@@ -899,8 +899,8 @@ mod tests {
         .unwrap();
 
         let snapshot = service.refresh_entitlement().await.unwrap().unwrap();
-        assert_eq!(snapshot.entitlement.plan, "premium");
-        assert_eq!(snapshot.entitlement.limits.push_per_day, 1000);
+        assert_eq!(snapshot.entitlement.plan, "pro");
+        assert_eq!(snapshot.entitlement.limits.push_per_day, 5000);
         let status = service.status();
         assert_eq!(status.server_id, server_id);
         assert_eq!(status.entitlement.unwrap().entitlement.status, "active");

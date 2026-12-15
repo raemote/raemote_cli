@@ -258,7 +258,7 @@ private and is not needed by a self-hoster.
    a message id after a failed attempt so a retry cannot double-send. `--private`
    hides the preview on the lock screen.
 
-`raemote status` shows the cached plan (`free` or `premium`), the effective
+`raemote status` shows the cached plan (`free` or `pro`), the effective
 daily push limit, and the last entitlement-refresh error. The relay remains the
 source of truth and enforces quota on every request; the local cache is only for
 diagnostics. The relay operator/development guide is in
