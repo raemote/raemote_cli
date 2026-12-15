@@ -12,6 +12,293 @@ use serde::{Deserialize, Serialize};
 // Schema
 // ---------------------------------------------------------------------------
 
+/// One key of the config get/set surface, with both directions next to each
+/// other so `config get` and `config set` can never drift apart.
+pub struct ConfigKey {
+    /// Dotted TOML key, e.g. `bind.token_ttl_secs`.
+    pub name: &'static str,
+    get: fn(&Config) -> String,
+    set: fn(&mut Config, &str) -> Result<()>,
+}
+
+macro_rules! config_keys {
+    ($( $key:literal => ($get:expr, $set:expr) ),* $(,)?) => {
+        /// Every key accepted by `raemote config get/set`. The only list.
+        pub const CONFIG_KEYS: &[ConfigKey] = &[
+            $(ConfigKey { name: $key, get: $get, set: $set }),*
+        ];
+    };
+}
+
+config_keys! {
+    "name" => (
+        |c: &Config| c.name.clone().unwrap_or_default(),
+        |c: &mut Config, v: &str| {
+            c.name = (!v.trim().is_empty()).then(|| v.to_string());
+            Ok(())
+        }
+    ),
+    "bind.token_ttl_secs" => (
+        |c: &Config| c.bind.token_ttl_secs.to_string(),
+        |c: &mut Config, v: &str| {
+            c.bind.token_ttl_secs = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "bind.max_failed_attempts" => (
+        |c: &Config| c.bind.max_failed_attempts.to_string(),
+        |c: &mut Config, v: &str| {
+            c.bind.max_failed_attempts = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "bind.max_concurrent_connections" => (
+        |c: &Config| c.bind.max_concurrent_connections.to_string(),
+        |c: &mut Config, v: &str| {
+            c.bind.max_concurrent_connections = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "bind.allow_invites" => (
+        |c: &Config| c.bind.allow_invites.to_string(),
+        |c: &mut Config, v: &str| {
+            c.bind.allow_invites = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "bind.invite_ttl_secs" => (
+        |c: &Config| c.bind.invite_ttl_secs.to_string(),
+        |c: &mut Config, v: &str| {
+            c.bind.invite_ttl_secs = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "bind.max_pending_invites" => (
+        |c: &Config| c.bind.max_pending_invites.to_string(),
+        |c: &mut Config, v: &str| {
+            c.bind.max_pending_invites = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "bind.allow_ports" => (
+        |c: &Config| {
+            c.bind
+                .allow_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        },
+        |c: &mut Config, v: &str| {
+            // Empty clears the default (every app); otherwise a comma list.
+            c.bind.allow_ports = if v.trim().is_empty() {
+                Vec::new()
+            } else {
+                v.split(',')
+                    .map(|port| {
+                        port.trim()
+                            .parse::<u16>()
+                            .with_context(|| format!("invalid port {port:?}"))
+                    })
+                    .collect::<Result<Vec<u16>, _>>()?
+            };
+            Ok(())
+        }
+    ),
+    "serve.max_concurrent_streams" => (
+        |c: &Config| c.serve.max_concurrent_streams.to_string(),
+        |c: &mut Config, v: &str| {
+            c.serve.max_concurrent_streams = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "serve.rate_limit.refill" => (
+        |c: &Config| c.serve.rate_limit.refill.to_string(),
+        |c: &mut Config, v: &str| {
+            c.serve.rate_limit.refill = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "serve.rate_limit.interval_ms" => (
+        |c: &Config| c.serve.rate_limit.interval_ms.to_string(),
+        |c: &mut Config, v: &str| {
+            c.serve.rate_limit.interval_ms = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "serve.rate_limit.max" => (
+        |c: &Config| c.serve.rate_limit.max.to_string(),
+        |c: &mut Config, v: &str| {
+            c.serve.rate_limit.max = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "sshd.enabled" => (
+        |c: &Config| c.sshd.enabled.to_string(),
+        |c: &mut Config, v: &str| {
+            c.sshd.enabled = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "sshd.port" => (
+        |c: &Config| c.sshd.port.to_string(),
+        |c: &mut Config, v: &str| {
+            c.sshd.port = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "network.proxy" => (
+        |c: &Config| c.network.proxy.clone().unwrap_or_default(),
+        |c: &mut Config, v: &str| {
+            c.network.proxy = (!v.is_empty()).then(|| v.to_string());
+            Ok(())
+        }
+    ),
+    "network.relay_url" => (
+        |c: &Config| c.network.relay_url.clone().unwrap_or_default(),
+        |c: &mut Config, v: &str| {
+            c.network.relay_url = (!v.is_empty()).then(|| v.to_string());
+            Ok(())
+        }
+    ),
+    "network.min_relay_protocol_version" => (
+        |c: &Config| c.network.min_relay_protocol_version.to_string(),
+        |c: &mut Config, v: &str| {
+            c.network.min_relay_protocol_version = v.parse().map_err(anyhow::Error::msg)?;
+            Ok(())
+        }
+    ),
+    "discovery.loopback_only" => (
+        |c: &Config| c.discovery.loopback_only.to_string(),
+        |c: &mut Config, v: &str| {
+            c.discovery.loopback_only = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "discovery.include_unattributed" => (
+        |c: &Config| c.discovery.include_unattributed.to_string(),
+        |c: &mut Config, v: &str| {
+            c.discovery.include_unattributed = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "watchdog.enabled" => (
+        |c: &Config| c.watchdog.enabled.to_string(),
+        |c: &mut Config, v: &str| {
+            c.watchdog.enabled = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "watchdog.warn_threshold" => (
+        |c: &Config| c.watchdog.warn_threshold.to_string(),
+        |c: &mut Config, v: &str| {
+            c.watchdog.warn_threshold = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "watchdog.offline_secs" => (
+        |c: &Config| c.watchdog.offline_secs.to_string(),
+        |c: &mut Config, v: &str| {
+            c.watchdog.offline_secs = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "watchdog.cooldown_secs" => (
+        |c: &Config| c.watchdog.cooldown_secs.to_string(),
+        |c: &mut Config, v: &str| {
+            c.watchdog.cooldown_secs = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "watchdog.max_cooldown_secs" => (
+        |c: &Config| c.watchdog.max_cooldown_secs.to_string(),
+        |c: &mut Config, v: &str| {
+            c.watchdog.max_cooldown_secs = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "push.enabled" => (
+        |c: &Config| c.push.enabled.to_string(),
+        |c: &mut Config, v: &str| {
+            c.push.enabled = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "push.relay_url" => (
+        |c: &Config| c.push.relay_url.clone(),
+        |c: &mut Config, v: &str| {
+            c.push.relay_url = v.to_string();
+            Ok(())
+        }
+    ),
+    "push.server_token" => (
+        |c: &Config| secret_state(&c.push.server_token).to_string(),
+        |c: &mut Config, v: &str| {
+            c.push.server_token = v.to_string();
+            Ok(())
+        }
+    ),
+    "push.server_id" => (
+        |c: &Config| c.push.server_id.clone(),
+        |c: &mut Config, v: &str| {
+            c.push.server_id = v.to_string();
+            Ok(())
+        }
+    ),
+    "push.request_timeout_secs" => (
+        |c: &Config| c.push.request_timeout_secs.to_string(),
+        |c: &mut Config, v: &str| {
+            c.push.request_timeout_secs = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "push.allow_insecure_loopback" => (
+        |c: &Config| c.push.allow_insecure_loopback.to_string(),
+        |c: &mut Config, v: &str| {
+            c.push.allow_insecure_loopback = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+}
+
+impl Config {
+    /// Read one config key in its CLI display form.
+    pub fn get_key(&self, key: &str) -> Option<String> {
+        CONFIG_KEYS
+            .iter()
+            .find(|entry| entry.name == key)
+            .map(|entry| (entry.get)(self))
+    }
+
+    /// Update one config key from its CLI string form.
+    pub fn set_key(&mut self, key: &str, value: &str) -> Result<()> {
+        let entry = CONFIG_KEYS
+            .iter()
+            .find(|entry| entry.name == key)
+            .ok_or_else(|| anyhow::anyhow!("unknown key: {key}"))?;
+        (entry.set)(self, value)
+    }
+
+    /// Config fields that only take effect after a daemon restart. Compared
+    /// field by field in one place so `reload` can't forget a new key.
+    pub fn restart_required_fields(&self, next: &Config) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.network.relay_url != next.network.relay_url {
+            fields.push("network.relay_url");
+        }
+        if self.network.min_relay_protocol_version != next.network.min_relay_protocol_version {
+            fields.push("network.min_relay_protocol_version");
+        }
+        if self.network.proxy != next.network.proxy {
+            fields.push("network.proxy");
+        }
+        if self.bind.max_concurrent_connections != next.bind.max_concurrent_connections {
+            fields.push("bind.max_concurrent_connections");
+        }
+        fields
+    }
+}
+
 /// The complete server configuration, as stored in `~/.raemote/config.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -179,6 +466,32 @@ impl Default for BindConfig {
             allow_invites: true,
             invite_ttl_secs: default_invite_ttl_secs(),
             max_pending_invites: default_max_pending_invites(),
+        }
+    }
+}
+
+impl BindConfig {
+    /// The default scope for a pairing link this config mints: the configured
+    /// `allow_ports` allowlist, or every app when it is empty.
+    pub fn default_scope(&self) -> crate::auth::Scope {
+        crate::auth::scope_from_ports(if self.allow_ports.is_empty() {
+            None
+        } else {
+            Some(self.allow_ports.clone())
+        })
+    }
+
+    /// The scope for one link, applying the CLI/API precedence:
+    /// explicit `--ports`, then explicit `--all`, then `default_scope()`.
+    pub fn link_scope(
+        &self,
+        allow_ports: Option<Vec<u16>>,
+        full_access: bool,
+    ) -> crate::auth::Scope {
+        match (allow_ports, full_access) {
+            (Some(ports), _) => crate::auth::scope_from_ports(Some(ports)),
+            (None, true) => crate::auth::Scope::All,
+            (None, false) => self.default_scope(),
         }
     }
 }
@@ -1231,5 +1544,126 @@ mod tests {
         assert_eq!(config.push.server_token, "super-secret-token");
         assert_eq!(secret_state(""), "unset");
         assert_eq!(secret_state("set"), "set");
+    }
+
+    #[test]
+    fn config_key_table_is_unique_and_every_key_reads_back() {
+        let mut seen = std::collections::HashSet::new();
+        let config = Config::default();
+        for entry in CONFIG_KEYS {
+            assert!(seen.insert(entry.name), "duplicate config key {}", entry.name);
+            assert!(
+                config.get_key(entry.name).is_some(),
+                "listed key {} is not gettable",
+                entry.name
+            );
+        }
+        assert_eq!(config.get_key("no.such.key"), None);
+    }
+
+    #[test]
+    fn config_set_roundtrips_each_kind_of_value() {
+        let mut config = Config::default();
+        config.set_key("name", "  My Server  ").unwrap();
+        assert_eq!(config.get_key("name").as_deref(), Some("  My Server  "));
+        config.set_key("name", "   ").unwrap();
+        assert_eq!(config.name, None);
+
+        config.set_key("bind.allow_ports", "3000, 8080").unwrap();
+        assert_eq!(config.bind.allow_ports, vec![3000, 8080]);
+        assert_eq!(
+            config.get_key("bind.allow_ports").as_deref(),
+            Some("3000,8080")
+        );
+        config.set_key("bind.allow_ports", "").unwrap();
+        assert!(config.bind.allow_ports.is_empty());
+
+        config
+            .set_key("network.min_relay_protocol_version", "v2")
+            .unwrap();
+        assert_eq!(
+            config.network.min_relay_protocol_version,
+            RelayProtocolVersionSetting::V2
+        );
+        assert_eq!(
+            config
+                .get_key("network.min_relay_protocol_version")
+                .as_deref(),
+            Some("v2")
+        );
+
+        config.set_key("push.relay_url", "https://push.example.com").unwrap();
+        assert_eq!(
+            config.get_key("push.relay_url").as_deref(),
+            Some("https://push.example.com")
+        );
+        config.set_key("push.server_token", "super-secret-token").unwrap();
+        assert_eq!(
+            config.get_key("push.server_token").as_deref(),
+            Some("set")
+        );
+        config.set_key("push.server_token", "").unwrap();
+        assert_eq!(
+            config.get_key("push.server_token").as_deref(),
+            Some("unset")
+        );
+
+        config.set_key("network.proxy", "http://127.0.0.1:10808").unwrap();
+        assert_eq!(
+            config.get_key("network.proxy").as_deref(),
+            Some("http://127.0.0.1:10808")
+        );
+        config.set_key("network.proxy", "").unwrap();
+        assert_eq!(config.network.proxy, None);
+    }
+
+    #[test]
+    fn config_set_rejects_unknown_keys_and_bad_values() {
+        let mut config = Config::default();
+        let err = config.set_key("no.such.key", "1").unwrap_err().to_string();
+        assert!(err.contains("unknown key"), "{err}");
+        assert!(config.set_key("bind.token_ttl_secs", "soon").is_err());
+        assert!(config.set_key("bind.allow_ports", "3000,nope").is_err());
+    }
+
+    #[test]
+    fn bind_link_scope_prefers_explicit_ports_then_all_then_default() {
+        let mut bind = BindConfig::default();
+        assert_eq!(bind.default_scope(), crate::auth::Scope::All);
+        bind.allow_ports = vec![3000, 8080];
+        assert_eq!(
+            bind.default_scope(),
+            crate::auth::Scope::Ports([3000u16, 8080].into_iter().collect())
+        );
+        // Explicit ports override the default and `full_access`.
+        assert_eq!(
+            bind.link_scope(Some(vec![9000]), true),
+            crate::auth::Scope::Ports([9000u16].into_iter().collect())
+        );
+        // Explicit --all wins over the configured default.
+        assert_eq!(bind.link_scope(None, true), crate::auth::Scope::All);
+        // Neither: the configured default.
+        assert_eq!(bind.link_scope(None, false), bind.default_scope());
+    }
+
+    #[test]
+    fn restart_required_fields_are_reported_from_one_place() {
+        let base = Config::default();
+        assert!(base.restart_required_fields(&base).is_empty());
+
+        let mut next = Config::default();
+        next.network.relay_url = Some("https://relay.example.com".into());
+        next.network.proxy = Some("http://127.0.0.1:10808".into());
+        next.network.min_relay_protocol_version = RelayProtocolVersionSetting::V2;
+        next.bind.max_concurrent_connections = 7;
+        assert_eq!(
+            base.restart_required_fields(&next),
+            vec![
+                "network.relay_url",
+                "network.min_relay_protocol_version",
+                "network.proxy",
+                "bind.max_concurrent_connections",
+            ]
+        );
     }
 }

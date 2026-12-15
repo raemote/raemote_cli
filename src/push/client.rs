@@ -190,12 +190,7 @@ impl RelayClient {
         let value = self
             .send_signed(Method::POST, "/v1/devices", &bytes)
             .await?;
-        serde_json::from_value(value).map_err(|err| RelayError {
-            status: Some(200),
-            code: "invalid_response".into(),
-            message: format!("relay returned an invalid device registration: {err}"),
-            retry_after: None,
-        })
+        parse_relay(value, "relay returned an invalid device registration")
     }
 
     /// Delete this server's binding to a relay device.
@@ -210,23 +205,13 @@ impl RelayClient {
     pub async fn push(&self, envelope: &Envelope) -> Result<PushReceipt, RelayError> {
         let bytes = serde_json::to_vec(envelope).map_err(internal_error)?;
         let value = self.send_signed(Method::POST, "/v1/push", &bytes).await?;
-        serde_json::from_value(value).map_err(|err| RelayError {
-            status: Some(200),
-            code: "invalid_response".into(),
-            message: format!("relay returned an invalid push result: {err}"),
-            retry_after: None,
-        })
+        parse_relay(value, "relay returned an invalid push result")
     }
 
     /// Fetch today's usage.
     pub async fn usage(&self) -> Result<Usage, RelayError> {
         let value = self.send_signed(Method::GET, "/v1/usage", &[]).await?;
-        serde_json::from_value(value).map_err(|err| RelayError {
-            status: Some(200),
-            code: "invalid_response".into(),
-            message: format!("relay returned invalid usage: {err}"),
-            retry_after: None,
-        })
+        parse_relay(value, "relay returned invalid usage")
     }
 
     /// Refresh this server's entitlement snapshot.
@@ -234,12 +219,7 @@ impl RelayClient {
         validate_path_component(server_id)?;
         let path = format!("/v1/servers/{server_id}/entitlement");
         let value = self.send_signed(Method::POST, &path, &[]).await?;
-        serde_json::from_value(value).map_err(|err| RelayError {
-            status: Some(200),
-            code: "invalid_response".into(),
-            message: format!("relay returned an invalid entitlement: {err}"),
-            retry_after: None,
-        })
+        parse_relay(value, "relay returned an invalid entitlement")
     }
 
     async fn send_signed(
@@ -329,6 +309,20 @@ struct ErrorBody {
     message: String,
     #[serde(default)]
     retry_after: Option<u64>,
+}
+
+/// Decode a successful relay response body, turning a schema mismatch into a
+/// structured `invalid_response` error.
+fn parse_relay<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+    description: &str,
+) -> Result<T, RelayError> {
+    serde_json::from_value(value).map_err(|err| RelayError {
+        status: Some(200),
+        code: "invalid_response".into(),
+        message: format!("{description}: {err}"),
+        retry_after: None,
+    })
 }
 
 fn internal_error(err: serde_json::Error) -> RelayError {

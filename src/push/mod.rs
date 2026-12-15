@@ -200,6 +200,83 @@ pub struct NotifyOutcome {
     pub dry_run: bool,
 }
 
+/// Machine-readable category of a push failure.
+///
+/// The HTTP layer maps this to a status/code once, instead of re-guessing from
+/// error message text (which turned every wording change into an API change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushErrorKind {
+    /// Push is off in config.
+    Disabled,
+    /// The target device has no local push registration.
+    NotRegistered,
+    /// The requested target app does not exist or is not shared with the device.
+    InvalidTarget,
+    /// The target is SSH but the server has SSH forwarding disabled.
+    SshDisabled,
+    /// A validated field or the encrypted payload is too large.
+    PayloadTooLarge,
+    /// The relay reported the daily quota is exhausted.
+    QuotaExceeded,
+    /// The relay reported the device's APNs token is no longer valid.
+    DeviceGone,
+    /// The relay could not be reached or answered malformed.
+    Relay,
+    /// Any other invalid request.
+    Invalid,
+}
+
+/// A push-subsystem error: a category for callers plus the original
+/// human-readable message (used by the CLI and HTTP `error` field).
+#[derive(Debug, Clone)]
+pub struct PushError {
+    kind: PushErrorKind,
+    message: String,
+}
+
+impl PushError {
+    /// Build an error with an explicit category.
+    pub fn new(kind: PushErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// The category callers branch on.
+    pub fn kind(&self) -> PushErrorKind {
+        self.kind
+    }
+
+    /// Classify and wrap a relay-client error.
+    pub fn relay(err: RelayError) -> Self {
+        let kind = match err.code.as_str() {
+            "quota_exceeded" => PushErrorKind::QuotaExceeded,
+            "device_gone" => PushErrorKind::DeviceGone,
+            "payload_too_large" => PushErrorKind::PayloadTooLarge,
+            "relay_timeout" | "relay_unreachable" | "relay_read_error" | "invalid_response"
+            | "push_not_configured" => PushErrorKind::Relay,
+            _ => PushErrorKind::Invalid,
+        };
+        Self {
+            kind,
+            message: err.to_string(),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::new(PushErrorKind::Invalid, message)
+    }
+}
+
+impl std::fmt::Display for PushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PushError {}
+
 /// Result of removing a device's registration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnregisterOutcome {
@@ -313,16 +390,16 @@ impl PushService {
         &self,
         node: EndpointId,
         request: RegisterRequest,
-    ) -> Result<PushRegistrationView> {
+    ) -> std::result::Result<PushRegistrationView, PushError> {
         let client = self
             .client()
-            .map_err(|err| anyhow::anyhow!("{err}"))?
-            .ok_or_else(|| anyhow::anyhow!("push is disabled (set push.enabled = true)"))?;
-        validate_key_id(&request.key_id)?;
-        decode_key(&request.key)?;
+            .map_err(PushError::relay)?
+            .ok_or_else(|| PushError::new(PushErrorKind::Disabled, "push is disabled (set push.enabled = true)"))?;
+        validate_key_id(&request.key_id).map_err(invalid_error)?;
+        decode_key(&request.key).map_err(invalid_error)?;
         validate_topic(&request.topic)?;
         let apns_token = normalize_apns_token(&request.apns_token)?;
-        let previous = self.registry.load(node)?;
+        let previous = self.registry.load(node).map_err(invalid_anyhow)?;
         let previous_device_id = previous.as_ref().map(|r| r.device_id.as_str());
         let registered = client
             .register_device(
@@ -332,7 +409,7 @@ impl PushService {
                 previous_device_id,
             )
             .await
-            .map_err(relay_to_anyhow)?;
+            .map_err(PushError::relay)?;
         let now = unix_now();
         let mut registration = PushRegistration {
             device_id: registered.device_id,
@@ -345,14 +422,19 @@ impl PushService {
             registration.keys = previous.keys;
         }
         registration.upsert_key(&request.key_id, &request.key, now);
-        self.registry.save(node, &registration)?;
+        self.registry
+            .save(node, &registration)
+            .map_err(invalid_anyhow)?;
         *self.last_error.write().expect("last_error poisoned") = None;
         Ok(self.view_for(node, Some(registration)))
     }
 
     /// Remove a device's local registration and best-effort delete its binding.
-    pub async fn unregister(&self, node: EndpointId) -> Result<UnregisterOutcome> {
-        let Some(registration) = self.registry.load(node)? else {
+    pub async fn unregister(
+        &self,
+        node: EndpointId,
+    ) -> std::result::Result<UnregisterOutcome, PushError> {
+        let Some(registration) = self.registry.load(node).map_err(invalid_anyhow)? else {
             return Ok(UnregisterOutcome {
                 removed: false,
                 relay_notified: false,
@@ -367,7 +449,7 @@ impl PushService {
                 Err(err) => warning = Some(err.to_string()),
             }
         }
-        let removed = self.registry.remove(node)?;
+        let removed = self.registry.remove(node).map_err(invalid_anyhow)?;
         if let Some(warning) = &warning {
             self.record_error(warning.clone());
         }
@@ -379,8 +461,11 @@ impl PushService {
     }
 
     /// Public view of one device's registration.
-    pub fn view(&self, node: EndpointId) -> Result<PushRegistrationView> {
-        let registration = self.registry.load(node)?;
+    pub fn view(
+        &self,
+        node: EndpointId,
+    ) -> std::result::Result<PushRegistrationView, PushError> {
+        let registration = self.registry.load(node).map_err(invalid_anyhow)?;
         Ok(self.view_for(node, registration))
     }
 
@@ -518,39 +603,55 @@ impl PushService {
     }
 
     /// Encrypt and (unless `dry_run`) send one notification.
-    pub async fn notify(&self, auth: &AuthState, request: NotifyRequest) -> Result<NotifyOutcome> {
+    pub async fn notify(
+        &self,
+        auth: &AuthState,
+        request: NotifyRequest,
+    ) -> std::result::Result<NotifyOutcome, PushError> {
         validate_title(&request.title)?;
         if request.content.len() > 8192 {
-            bail!("content is too long");
+            return Err(PushError::new(
+                PushErrorKind::PayloadTooLarge,
+                "content is too long",
+            ));
         }
-        let registration = self.registry.load(request.node)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "push_not_registered: this device has no push registration. V1 only \
-                     supports raemoted → iOS; a CLI-only client cannot receive notifications"
-            )
-        })?;
+        let registration = self
+            .registry
+            .load(request.node)
+            .map_err(invalid_anyhow)?
+            .ok_or_else(|| {
+                PushError::new(
+                    PushErrorKind::NotRegistered,
+                    "push_not_registered: this device has no push registration. V1 only \
+                     supports raemoted → iOS; a CLI-only client cannot receive notifications",
+                )
+            })?;
         let key = registration
             .current_key()
-            .ok_or_else(|| anyhow::anyhow!("push registration has no key"))?;
-        let key_bytes = decode_key(&key.key)?;
+            .ok_or_else(|| PushError::invalid("push registration has no key"))?;
+        let key_bytes = decode_key(&key.key).map_err(invalid_error)?;
         self.validate_target(auth, request.node, request.target.as_ref())?;
 
         let ttl = request.ttl_secs.unwrap_or(DEFAULT_TTL_SECS);
         if ttl < MIN_TTL_SECS {
-            bail!("ttl must be at least {MIN_TTL_SECS} seconds");
+            return Err(PushError::invalid(format!(
+                "ttl must be at least {MIN_TTL_SECS} seconds"
+            )));
         }
         if ttl > MAX_TTL_SECS {
-            bail!("ttl must be at most {MAX_TTL_SECS} seconds (7 days)");
+            return Err(PushError::invalid(format!(
+                "ttl must be at most {MAX_TTL_SECS} seconds (7 days)"
+            )));
         }
         if let Some(collapse) = &request.collapse {
-            validate_collapse(collapse)?;
+            validate_collapse(collapse).map_err(invalid_error)?;
         }
         let now = unix_now();
         let exp = now.saturating_add(ttl);
         let id = match request.message_id {
             Some(value) => uuid::Uuid::parse_str(&value)
                 .map(|id| id.to_string())
-                .map_err(|_| anyhow::anyhow!("message id must be a UUID"))?,
+                .map_err(|_| PushError::invalid("message id must be a UUID"))?,
             None => new_message_id(),
         };
         let nonce = new_nonce();
@@ -576,7 +677,7 @@ impl PushService {
             private: request.private,
             target: request.target,
         };
-        let ciphertext = envelope::encrypt(&key_bytes, &aad, &plaintext)?;
+        let ciphertext = envelope::encrypt(&key_bytes, &aad, &plaintext).map_err(invalid_error)?;
         let envelope = Envelope {
             v: envelope::PROTOCOL_VERSION,
             id: id.clone(),
@@ -590,12 +691,14 @@ impl PushService {
         };
         let payload_size = estimated_apns_payload_size(&node, &envelope);
         if payload_size > MAX_APNS_PAYLOAD_BYTES {
-            bail!(
-                "notification is too large for APNs ({} bytes, limit {}); \
-                 shorten the title/content/path",
-                payload_size,
-                MAX_APNS_PAYLOAD_BYTES
-            );
+            return Err(PushError::new(
+                PushErrorKind::PayloadTooLarge,
+                format!(
+                    "notification is too large for APNs ({} bytes, limit {}); \
+                     shorten the title/content/path",
+                    payload_size, MAX_APNS_PAYLOAD_BYTES
+                ),
+            ));
         }
         let mut outcome = NotifyOutcome {
             ok: true,
@@ -613,8 +716,8 @@ impl PushService {
         }
         let client = self
             .client()
-            .map_err(|err| anyhow::anyhow!("{err}"))?
-            .ok_or_else(|| anyhow::anyhow!("push is disabled (set push.enabled = true)"))?;
+            .map_err(PushError::relay)?
+            .ok_or_else(|| PushError::new(PushErrorKind::Disabled, "push is disabled (set push.enabled = true)"))?;
         match client.push(&envelope).await {
             Ok(receipt) => {
                 outcome.apns_id = receipt.apns_id;
@@ -624,9 +727,13 @@ impl PushService {
             }
             Err(err) => {
                 self.record_error(err.to_string());
-                Err(anyhow::anyhow!(
-                    "{err} (message id {} — reuse it with --id to retry safely)",
-                    outcome.id
+                let kind = PushError::relay(err.clone()).kind();
+                Err(PushError::new(
+                    kind,
+                    format!(
+                        "{err} (message id {} — reuse it with --id to retry safely)",
+                        outcome.id
+                    ),
                 ))
             }
         }
@@ -637,30 +744,39 @@ impl PushService {
         auth: &AuthState,
         node: EndpointId,
         target: Option<&NotifyTarget>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), PushError> {
         match target {
             None | Some(NotifyTarget::Server) => Ok(()),
             Some(NotifyTarget::App { name, path }) => {
-                validate_app_path(path)?;
+                validate_app_path(path).map_err(invalid_error)?;
                 let origin = {
                     let catalog = self.catalog.read().expect("catalog poisoned");
                     catalog.find(name).map(|app| app.origin.clone())
                 };
                 let Some(origin) = origin else {
-                    bail!("unknown app \"{name}\" in the current catalog");
+                    return Err(PushError::new(
+                        PushErrorKind::InvalidTarget,
+                        format!("unknown app \"{name}\" in the current catalog"),
+                    ));
                 };
                 if !auth.can_access_port(node, origin.port) {
-                    bail!("app \"{name}\" is not shared with this device");
+                    return Err(PushError::new(
+                        PushErrorKind::InvalidTarget,
+                        format!("app \"{name}\" is not shared with this device"),
+                    ));
                 }
                 Ok(())
             }
             Some(NotifyTarget::Ssh { user }) => {
                 if let Some(user) = user {
-                    validate_username(user)?;
+                    validate_username(user).map_err(invalid_error)?;
                 }
                 let sshd = self.config.read().expect("config poisoned").sshd.enabled;
                 if !sshd {
-                    bail!("SSH forwarding is disabled (set sshd.enabled = true)");
+                    return Err(PushError::new(
+                        PushErrorKind::SshDisabled,
+                        "SSH forwarding is disabled (set sshd.enabled = true)",
+                    ));
                 }
                 Ok(())
             }
@@ -731,43 +847,54 @@ pub fn resolve_device(auth: &AuthState, needle: &str) -> Result<EndpointId> {
     }
 }
 
-fn relay_to_anyhow(err: RelayError) -> anyhow::Error {
-    anyhow::anyhow!("{err}")
+/// Convert an anyhow error from the registry/file layer into the generic
+/// "invalid request" push category (matching the old message-based fallback).
+fn invalid_anyhow(err: anyhow::Error) -> PushError {
+    PushError::invalid(err.to_string())
 }
 
-fn validate_title(title: &str) -> Result<()> {
+fn invalid_error(err: impl std::fmt::Display) -> PushError {
+    PushError::invalid(err.to_string())
+}
+
+fn validate_title(title: &str) -> std::result::Result<(), PushError> {
     if title.trim().is_empty() {
-        bail!("title must not be empty");
+        return Err(PushError::invalid("title must not be empty"));
     }
     if title.len() > 512 {
-        bail!("title is too long");
+        return Err(PushError::new(
+            PushErrorKind::PayloadTooLarge,
+            "title is too long",
+        ));
     }
     if title.chars().any(|c| c.is_control()) {
-        bail!("title contains a control character");
+        return Err(PushError::invalid("title contains a control character"));
     }
     Ok(())
 }
 
-fn validate_topic(topic: &str) -> Result<()> {
+fn validate_topic(topic: &str) -> std::result::Result<(), PushError> {
     if topic.is_empty() || topic.len() > 255 {
-        bail!("invalid APNs topic");
+        return Err(PushError::invalid("invalid APNs topic"));
     }
     if !topic
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
-        bail!("invalid APNs topic");
+        return Err(PushError::invalid("invalid APNs topic"));
     }
     Ok(())
 }
 
-fn normalize_apns_token(token: &str) -> Result<String> {
+fn normalize_apns_token(token: &str) -> std::result::Result<String, PushError> {
     let token = token.trim();
     if token.len() < 2 || token.len() > 400 || !token.len().is_multiple_of(2) {
-        bail!("APNs token must be hex and at most 200 bytes");
+        return Err(PushError::invalid(
+            "APNs token must be hex and at most 200 bytes",
+        ));
     }
     if !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("APNs token must be hex");
+        return Err(PushError::invalid("APNs token must be hex"));
     }
     Ok(token.to_ascii_lowercase())
 }
@@ -813,6 +940,48 @@ mod tests {
         let name = crate::auth::default_device_name(b);
         assert_eq!(resolve_device(&auth, &name).unwrap(), b);
         assert!(resolve_device(&auth, "not-a-device").is_err());
+    }
+
+    #[test]
+    fn push_errors_carry_an_explicit_kind() {
+        let relay = |code: &str| RelayError {
+            status: Some(429),
+            code: code.into(),
+            message: "relay said no".into(),
+            retry_after: None,
+        };
+        assert_eq!(
+            PushError::relay(relay("quota_exceeded")).kind(),
+            PushErrorKind::QuotaExceeded
+        );
+        assert_eq!(
+            PushError::relay(relay("device_gone")).kind(),
+            PushErrorKind::DeviceGone
+        );
+        assert_eq!(
+            PushError::relay(relay("payload_too_large")).kind(),
+            PushErrorKind::PayloadTooLarge
+        );
+        assert_eq!(
+            PushError::relay(relay("relay_timeout")).kind(),
+            PushErrorKind::Relay
+        );
+        assert_eq!(
+            PushError::relay(relay("bad_signature")).kind(),
+            PushErrorKind::Invalid
+        );
+        assert_eq!(
+            validate_title(&"x".repeat(513)).unwrap_err().kind(),
+            PushErrorKind::PayloadTooLarge
+        );
+        assert_eq!(
+            validate_title("ok\n").unwrap_err().kind(),
+            PushErrorKind::Invalid
+        );
+        assert_eq!(
+            normalize_apns_token("zz").unwrap_err().kind(),
+            PushErrorKind::Invalid
+        );
     }
 
     #[test]

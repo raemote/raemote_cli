@@ -37,7 +37,7 @@ use crate::config::Config;
 use crate::discovery::model::Origin;
 use crate::iroh_stream::IrohStream;
 use crate::push::envelope::NotifyTarget;
-use crate::push::{NotifyRequest, PushService, RegisterRequest};
+use crate::push::{NotifyRequest, PushError, PushErrorKind, PushService, RegisterRequest};
 
 /// ALPN for serving the HTTP API to authorized clients only.
 pub const SERVE_ALPN: &[u8] = b"raemote/0";
@@ -152,13 +152,30 @@ impl LimiterRegistry {
     }
 }
 
-/// Handle to the discovery engine, so the HTTP API can trigger a scan.
+/// Handle to the discovery engine, so callers can trigger a scan and wait for
+/// it to finish. One shared place for the notify/generation protocol.
 #[derive(Clone)]
 pub struct DiscoveryHandle {
     /// Signalled to request an immediate scan.
     pub trigger: Arc<Notify>,
     /// Bumped after each scan; used to wait for one to finish.
     pub generation: Arc<AtomicU64>,
+}
+
+impl DiscoveryHandle {
+    /// Request a scan and wait up to `timeout` for a scan to complete. The
+    /// generation is read before notifying, so a scan already in flight that
+    /// finishes counts as completion too.
+    pub async fn refresh(&self, timeout: Duration) {
+        let before = self.generation.load(Ordering::Relaxed);
+        self.trigger.notify_one();
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.generation.load(Ordering::Relaxed) == before
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
 
 /// Shared state for every request served over an iroh stream.
@@ -422,252 +439,245 @@ async fn handle(
         "credential-filtered headers"
     );
 
-    if path == "/_hub/push" {
-        let Some(push) = state.push.clone() else {
-            return Ok(error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "push_unavailable",
-                "this daemon was started without the push subsystem",
-                None,
-            ));
-        };
-        return Ok(match method {
-            Method::GET => match push.view(node) {
+    let Some(endpoint) = Endpoint::parse(&path) else {
+        tracing::warn!(path, "no matching route");
+        return Ok(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("no such route: {path}"),
+            None,
+        ));
+    };
+
+    match endpoint {
+        Endpoint::Push => {
+            let Some(push) = state.push.clone() else {
+                return Ok(push_unavailable());
+            };
+            Ok(match method {
+                Method::GET => match push.view(node) {
+                    Ok(view) => json_response(
+                        StatusCode::OK,
+                        serde_json::to_value(view).unwrap_or_default(),
+                    ),
+                    Err(err) => push_error_response(&err),
+                },
+                Method::PUT | Method::POST => {
+                    match read_json_body::<RegisterRequest>(req, 16 * 1024).await {
+                        Ok(registration) => match push.register(node, registration).await {
+                            Ok(view) => json_response(
+                                StatusCode::OK,
+                                serde_json::to_value(view).unwrap_or_default(),
+                            ),
+                            Err(err) => push_error_response(&err),
+                        },
+                        Err(response) => response,
+                    }
+                }
+                Method::DELETE => match push.unregister(node).await {
+                    Ok(outcome) => json_response(
+                        StatusCode::OK,
+                        serde_json::to_value(outcome).unwrap_or_default(),
+                    ),
+                    Err(err) => push_error_response(&err),
+                },
+                _ => method_not_allowed("use GET, PUT, or DELETE"),
+            })
+        }
+        Endpoint::PushEnroll => {
+            let Some(push) = state.push.clone() else {
+                return Ok(push_unavailable());
+            };
+            if method != Method::POST {
+                return Ok(method_not_allowed("use POST"));
+            }
+            Ok(json_response(
+                StatusCode::OK,
+                serde_json::to_value(push.enrollment_proof()).unwrap_or_default(),
+            ))
+        }
+        Endpoint::PushCredential => {
+            if method != Method::PUT && method != Method::POST {
+                return Ok(method_not_allowed("use PUT"));
+            }
+            let request =
+                match read_json_body::<crate::push::InstallCredentialRequest>(req, 16 * 1024).await
+                {
+                    Ok(request) => request,
+                    Err(response) => return Ok(response),
+                };
+            return Ok(match install_push_credential(&state, request).await {
                 Ok(view) => json_response(
                     StatusCode::OK,
                     serde_json::to_value(view).unwrap_or_default(),
                 ),
-                Err(err) => push_error_response(&err),
-            },
-            Method::PUT | Method::POST => {
-                match read_json_body::<RegisterRequest>(req, 16 * 1024).await {
-                    Ok(registration) => match push.register(node, registration).await {
-                        Ok(view) => json_response(
-                            StatusCode::OK,
-                            serde_json::to_value(view).unwrap_or_default(),
-                        ),
-                        Err(err) => push_error_response(&err),
-                    },
-                    Err(response) => response,
-                }
-            }
-            Method::DELETE => match push.unregister(node).await {
-                Ok(outcome) => json_response(
-                    StatusCode::OK,
-                    serde_json::to_value(outcome).unwrap_or_default(),
+                Err(err) => error_response(
+                    StatusCode::BAD_REQUEST,
+                    "push_credential_invalid",
+                    &format!("{err:#}"),
+                    None,
                 ),
-                Err(err) => push_error_response(&err),
-            },
-            _ => error_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method_not_allowed",
-                "use GET, PUT, or DELETE",
-                None,
-            ),
-        });
-    }
-
-    if path == "/_hub/push/enroll" {
-        let Some(push) = state.push.clone() else {
-            return Ok(error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "push_unavailable",
-                "this daemon was started without the push subsystem",
-                None,
-            ));
-        };
-        if method != Method::POST {
-            return Ok(error_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method_not_allowed",
-                "use POST",
-                None,
-            ));
+            });
         }
-        return Ok(json_response(
-            StatusCode::OK,
-            serde_json::to_value(push.enrollment_proof()).unwrap_or_default(),
-        ));
-    }
-
-    if path == "/_hub/push/credential" {
-        if method != Method::PUT && method != Method::POST {
-            return Ok(error_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method_not_allowed",
-                "use PUT",
-                None,
-            ));
-        }
-        let request =
-            match read_json_body::<crate::push::InstallCredentialRequest>(req, 16 * 1024).await {
-                Ok(request) => request,
-                Err(response) => return Ok(response),
+        Endpoint::PushTest => {
+            if method != Method::POST {
+                return Ok(method_not_allowed("use POST"));
+            }
+            let Some(push) = state.push.clone() else {
+                return Ok(push_unavailable());
             };
-        return Ok(match install_push_credential(&state, request).await {
-            Ok(view) => json_response(
-                StatusCode::OK,
-                serde_json::to_value(view).unwrap_or_default(),
-            ),
-            Err(err) => error_response(
-                StatusCode::BAD_REQUEST,
-                "push_credential_invalid",
-                &format!("{err:#}"),
-                None,
-            ),
-        });
-    }
-
-    if path == "/_hub/push/test" {
-        if method != Method::POST {
-            return Ok(error_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method_not_allowed",
-                "use POST",
-                None,
-            ));
-        }
-        let Some(push) = state.push.clone() else {
-            return Ok(error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "push_unavailable",
-                "this daemon was started without the push subsystem",
-                None,
-            ));
-        };
-        return Ok(
-            match push
-                .notify(
-                    &auth,
-                    NotifyRequest {
-                        node,
-                        title: "Raemote".into(),
-                        content: "Notifications are working.".into(),
-                        target: Some(NotifyTarget::Server),
-                        ttl_secs: None,
-                        collapse: None,
-                        private: false,
-                        dry_run: false,
-                        message_id: None,
-                    },
-                )
-                .await
-            {
-                Ok(outcome) => json_response(
-                    StatusCode::OK,
-                    serde_json::to_value(outcome).unwrap_or_default(),
-                ),
-                Err(err) => push_error_response(&err),
-            },
-        );
-    }
-
-    if path == "/_hub/catalog" {
-        let resp = catalog(&state, &auth, node);
-        tracing::info!(status = %resp.status(), "responding with catalog");
-        return Ok(resp);
-    }
-
-    if path == "/_hub/discover" {
-        let resp = discover(&state, &auth, node).await;
-        tracing::info!(status = %resp.status(), "responding with discovery result");
-        return Ok(resp);
-    }
-
-    if path == "/_hub/info" {
-        return Ok(info(&state, &auth, node));
-    }
-
-    if path == "/_hub/devices" {
-        return Ok(devices(&auth, node));
-    }
-
-    if path == "/_hub/device" {
-        if method == Method::PUT || method == Method::POST {
-            return Ok(rename_self(&auth, node, req).await);
-        }
-        return Ok(error_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-            "use PUT to set this device's name",
-            None,
-        ));
-    }
-
-    if path == "/_hub/invite" {
-        if method == Method::POST {
-            return Ok(create_invite(&state, &auth, node, req).await);
-        }
-        return Ok(error_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-            "use POST to create an invitation",
-            None,
-        ));
-    }
-
-    if let Some(rest) = path.strip_prefix("/app/") {
-        let mut segments = rest.splitn(2, '/');
-        let name = segments.next().unwrap_or_default();
-        let sub_path = segments.next().unwrap_or_default();
-        // Look up the origin, clone it, then drop the guard before any await.
-        let origin = {
-            let catalog = state.catalog.read().expect("catalog poisoned");
-            catalog.find(name).map(|app| app.origin.clone())
-        };
-        match origin {
-            Some(origin) => {
-                // Scope gate: a restricted device may only reach apps its
-                // scope allows. Checked after name→origin resolution so the
-                // decision is about the actual upstream, not the label.
-                if !auth.can_access_port(node, origin.port) {
-                    tracing::warn!(app = %name, port = origin.port, "app not shared with this device");
-                    return Ok(error_response(
-                        StatusCode::FORBIDDEN,
-                        "not_allowed_for_device",
-                        &format!("app \"{name}\" is not shared with this device"),
-                        Some("the server owner can grant access with `raemote devices access`"),
-                    ));
-                }
-                tracing::info!(app = %name, authority = %origin.authority(), sub_path, "proxying to origin");
-                return proxy(&state, req, &origin, sub_path).await;
-            }
-            None => {
-                tracing::warn!(app = %name, "unknown app");
-                return Ok(error_response(
-                    StatusCode::NOT_FOUND,
-                    "unknown_app",
-                    &format!("unknown app \"{name}\""),
-                    Some(
-                        "it may have stopped — refresh the app list, or run `raemote discover` on the server",
+            return Ok(
+                match push
+                    .notify(
+                        &auth,
+                        NotifyRequest {
+                            node,
+                            title: "Raemote".into(),
+                            content: "Notifications are working.".into(),
+                            target: Some(NotifyTarget::Server),
+                            ttl_secs: None,
+                            collapse: None,
+                            private: false,
+                            dry_run: false,
+                            message_id: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(outcome) => json_response(
+                        StatusCode::OK,
+                        serde_json::to_value(outcome).unwrap_or_default(),
                     ),
-                ));
+                    Err(err) => push_error_response(&err),
+                },
+            );
+        }
+        Endpoint::Catalog => {
+            let resp = catalog(&state, &auth, node);
+            tracing::info!(status = %resp.status(), "responding with catalog");
+            Ok(resp)
+        }
+        Endpoint::Discover => {
+            let resp = discover(&state, &auth, node).await;
+            tracing::info!(status = %resp.status(), "responding with discovery result");
+            Ok(resp)
+        }
+        Endpoint::Info => Ok(info(&state, &auth, node)),
+        Endpoint::Devices => Ok(devices(&auth, node)),
+        Endpoint::Device => {
+            if method == Method::PUT || method == Method::POST {
+                Ok(rename_self(&auth, node, req).await)
+            } else {
+                Ok(method_not_allowed("use PUT to set this device's name"))
+            }
+        }
+        Endpoint::Invite => {
+            if method == Method::POST {
+                Ok(create_invite(&state, &auth, node, req).await)
+            } else {
+                Ok(method_not_allowed("use POST to create an invitation"))
+            }
+        }
+        Endpoint::App { name, sub_path } => {
+            // Look up the origin, clone it, then drop the guard before any await.
+            let origin = {
+                let catalog = state.catalog.read().expect("catalog poisoned");
+                catalog.find(&name).map(|app| app.origin.clone())
+            };
+            match origin {
+                Some(origin) => {
+                    // Scope gate: a restricted device may only reach apps its
+                    // scope allows. Checked after name→origin resolution so the
+                    // decision is about the actual upstream, not the label.
+                    if !auth.can_access_port(node, origin.port) {
+                        tracing::warn!(app = %name, port = origin.port, "app not shared with this device");
+                        return Ok(error_response(
+                            StatusCode::FORBIDDEN,
+                            "not_allowed_for_device",
+                            &format!("app \"{name}\" is not shared with this device"),
+                            Some("the server owner can grant access with `raemote devices access`"),
+                        ));
+                    }
+                    tracing::info!(app = %name, authority = %origin.authority(), sub_path, "proxying to origin");
+                    proxy(&state, req, &origin, &sub_path).await
+                }
+                None => {
+                    tracing::warn!(app = %name, "unknown app");
+                    Ok(error_response(
+                        StatusCode::NOT_FOUND,
+                        "unknown_app",
+                        &format!("unknown app \"{name}\""),
+                        Some(
+                            "it may have stopped — refresh the app list, or run `raemote discover` on the server",
+                        ),
+                    ))
+                }
             }
         }
     }
-
-    tracing::warn!(path, "no matching route");
-    Ok(error_response(
-        StatusCode::NOT_FOUND,
-        "not_found",
-        &format!("no such route: {path}"),
-        None,
-    ))
 }
 
+/// The hub HTTP endpoints, parsed from the request path alone; method rules
+/// stay with each endpoint's handler. Keeping the path table as one enum makes
+/// the routing surface explicit and testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Endpoint {
+    Push,
+    PushEnroll,
+    PushCredential,
+    PushTest,
+    Catalog,
+    Discover,
+    Info,
+    Devices,
+    Device,
+    Invite,
+    App { name: String, sub_path: String },
+}
+
+impl Endpoint {
+    fn parse(path: &str) -> Option<Self> {
+        let endpoint = match path {
+            "/_hub/push" => Self::Push,
+            "/_hub/push/enroll" => Self::PushEnroll,
+            "/_hub/push/credential" => Self::PushCredential,
+            "/_hub/push/test" => Self::PushTest,
+            "/_hub/catalog" => Self::Catalog,
+            "/_hub/discover" => Self::Discover,
+            "/_hub/info" => Self::Info,
+            "/_hub/devices" => Self::Devices,
+            "/_hub/device" => Self::Device,
+            "/_hub/invite" => Self::Invite,
+            _ => {
+                let rest = path.strip_prefix("/app/")?;
+                let (name, sub_path) = rest.split_once('/').unwrap_or((rest, ""));
+                Self::App {
+                    name: name.to_string(),
+                    sub_path: sub_path.to_string(),
+                }
+            }
+        };
+        Some(endpoint)
+    }
+}
+
+fn push_unavailable() -> Response<ResBody> {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "push_unavailable",
+        "this daemon was started without the push subsystem",
+        None,
+    )
+}
+
+fn method_not_allowed(usage: &str) -> Response<ResBody> {
+    error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", usage, None)
+}
 /// Trigger an immediate discovery scan (if wired) and wait briefly for it to
 /// finish, then return the refreshed catalog.
 async fn discover(state: &AppState, auth: &AuthState, node: EndpointId) -> Response<ResBody> {
-    let Some(handle) = &state.discovery else {
-        return catalog(state, auth, node);
-    };
-    let before = handle.generation.load(Ordering::Relaxed);
-    handle.trigger.notify_one();
-    let deadline = tokio::time::Instant::now() + DISCOVER_WAIT;
-    while handle.generation.load(Ordering::Relaxed) == before
-        && tokio::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    if let Some(handle) = &state.discovery {
+        handle.refresh(DISCOVER_WAIT).await;
     }
     catalog(state, auth, node)
 }
@@ -774,6 +784,25 @@ enum LimitError {
     Io,
 }
 
+/// The HTTP response for a bounded-body read failure, shared by every route
+/// that accepts an optional JSON body.
+fn limited_body_response(err: LimitError) -> Response<ResBody> {
+    match err {
+        LimitError::TooLarge => error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+            "request body too large",
+            None,
+        ),
+        LimitError::Io => error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "could not read the request body",
+            None,
+        ),
+    }
+}
+
 /// Collect a bounded amount of body, refusing past `MAX_RENAME_BODY` so an
 /// oversized body cannot buffer unbounded daemon memory.
 async fn collect_limited_body(req: Request<Incoming>) -> Result<Bytes, LimitError> {
@@ -821,22 +850,7 @@ async fn rename_self(
     // The declared Content-Length is checked inside `collect_limited_body`.
     let body = match collect_limited_body(req).await {
         Ok(body) => body,
-        Err(LimitError::TooLarge) => {
-            return error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "body_too_large",
-                "request body too large",
-                None,
-            );
-        }
-        Err(LimitError::Io) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "could not read the request body",
-                None,
-            );
-        }
+        Err(err) => return limited_body_response(err),
     };
     let parsed: RenameBody = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
@@ -920,22 +934,7 @@ async fn create_invite(
                 }
             }
         }
-        Err(LimitError::TooLarge) => {
-            return error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "body_too_large",
-                "request body too large",
-                None,
-            );
-        }
-        Err(LimitError::Io) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "could not read the request body",
-                None,
-            );
-        }
+        Err(err) => return limited_body_response(err),
     };
 
     let inviter_scope = auth.scope_for(node);
@@ -1507,29 +1506,25 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// Map a push-subsystem error to a stable HTTP status/code.
-fn push_error_response(err: &anyhow::Error) -> Response<ResBody> {
-    let text = err.to_string();
-    let (status, code) = if text.contains("push_not_registered") {
-        (StatusCode::CONFLICT, "push_not_registered")
-    } else if text.contains("push is disabled") {
-        (StatusCode::SERVICE_UNAVAILABLE, "push_disabled")
-    } else if text.contains("unknown app") || text.contains("not shared") {
-        (StatusCode::BAD_REQUEST, "invalid_target")
-    } else if text.contains("SSH forwarding is disabled") {
-        (StatusCode::BAD_REQUEST, "ssh_disabled")
-    } else if text.contains("too large") || text.contains("too long") {
-        (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
-    } else if text.contains("quota_exceeded") {
-        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
-    } else if text.contains("device_gone") {
-        (StatusCode::GONE, "device_gone")
-    } else if text.contains("relay") || text.contains("push relay") {
-        (StatusCode::BAD_GATEWAY, "relay_error")
-    } else {
-        (StatusCode::BAD_REQUEST, "push_error")
-    };
-    error_response(status, code, &text, None)
+/// Map a push-subsystem error category to its stable HTTP status/code.
+fn push_error_status_code(kind: PushErrorKind) -> (StatusCode, &'static str) {
+    match kind {
+        PushErrorKind::NotRegistered => (StatusCode::CONFLICT, "push_not_registered"),
+        PushErrorKind::Disabled => (StatusCode::SERVICE_UNAVAILABLE, "push_disabled"),
+        PushErrorKind::InvalidTarget => (StatusCode::BAD_REQUEST, "invalid_target"),
+        PushErrorKind::SshDisabled => (StatusCode::BAD_REQUEST, "ssh_disabled"),
+        PushErrorKind::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+        PushErrorKind::QuotaExceeded => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
+        PushErrorKind::DeviceGone => (StatusCode::GONE, "device_gone"),
+        PushErrorKind::Relay => (StatusCode::BAD_GATEWAY, "relay_error"),
+        PushErrorKind::Invalid => (StatusCode::BAD_REQUEST, "push_error"),
+    }
+}
+
+/// Map a typed push error to an HTTP response.
+fn push_error_response(err: &PushError) -> Response<ResBody> {
+    let (status, code) = push_error_status_code(err.kind());
+    error_response(status, code, &err.to_string(), None)
 }
 
 fn json_response(status: StatusCode, value: serde_json::Value) -> Response<ResBody> {
@@ -1578,6 +1573,86 @@ fn full(body: impl Into<Bytes>) -> ResBody {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn endpoint_parse_covers_every_hub_route_and_app_shape() {
+        assert_eq!(Endpoint::parse("/_hub/push"), Some(Endpoint::Push));
+        assert_eq!(Endpoint::parse("/_hub/push/enroll"), Some(Endpoint::PushEnroll));
+        assert_eq!(
+            Endpoint::parse("/_hub/push/credential"),
+            Some(Endpoint::PushCredential)
+        );
+        assert_eq!(Endpoint::parse("/_hub/push/test"), Some(Endpoint::PushTest));
+        assert_eq!(Endpoint::parse("/_hub/catalog"), Some(Endpoint::Catalog));
+        assert_eq!(Endpoint::parse("/_hub/discover"), Some(Endpoint::Discover));
+        assert_eq!(Endpoint::parse("/_hub/info"), Some(Endpoint::Info));
+        assert_eq!(Endpoint::parse("/_hub/devices"), Some(Endpoint::Devices));
+        assert_eq!(Endpoint::parse("/_hub/device"), Some(Endpoint::Device));
+        assert_eq!(Endpoint::parse("/_hub/invite"), Some(Endpoint::Invite));
+        assert_eq!(
+            Endpoint::parse("/app/wiki"),
+            Some(Endpoint::App {
+                name: "wiki".into(),
+                sub_path: String::new()
+            })
+        );
+        assert_eq!(
+            Endpoint::parse("/app/wiki/"),
+            Some(Endpoint::App {
+                name: "wiki".into(),
+                sub_path: String::new()
+            })
+        );
+        assert_eq!(
+            Endpoint::parse("/app/wiki/a/b?x=1"),
+            Some(Endpoint::App {
+                name: "wiki".into(),
+                sub_path: "a/b?x=1".into()
+            })
+        );
+        assert_eq!(Endpoint::parse("/app/"), Some(Endpoint::App { name: String::new(), sub_path: String::new() }));
+        assert_eq!(Endpoint::parse("/nope"), None);
+        assert_eq!(Endpoint::parse("/app"), None);
+    }
+
+    #[test]
+    fn push_errors_map_to_one_stable_status_and_code() {
+        let cases = [
+            (PushErrorKind::NotRegistered, StatusCode::CONFLICT, "push_not_registered"),
+            (PushErrorKind::Disabled, StatusCode::SERVICE_UNAVAILABLE, "push_disabled"),
+            (PushErrorKind::InvalidTarget, StatusCode::BAD_REQUEST, "invalid_target"),
+            (PushErrorKind::SshDisabled, StatusCode::BAD_REQUEST, "ssh_disabled"),
+            (PushErrorKind::PayloadTooLarge, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+            (PushErrorKind::QuotaExceeded, StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
+            (PushErrorKind::DeviceGone, StatusCode::GONE, "device_gone"),
+            (PushErrorKind::Relay, StatusCode::BAD_GATEWAY, "relay_error"),
+            (PushErrorKind::Invalid, StatusCode::BAD_REQUEST, "push_error"),
+        ];
+        for (kind, status, code) in cases {
+            assert_eq!(push_error_status_code(kind), (status, code));
+            let err = PushError::new(kind, "message");
+            let response = push_error_response(&err);
+            assert_eq!(response.status(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_handle_refresh_waits_for_the_generated_scan() {
+        let handle = DiscoveryHandle {
+            trigger: Arc::new(Notify::new()),
+            generation: Arc::new(AtomicU64::new(0)),
+        };
+        let trigger = handle.trigger.clone();
+        let generation = handle.generation.clone();
+        let scanner = tokio::spawn(async move {
+            trigger.notified().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            generation.fetch_add(1, Ordering::Relaxed);
+        });
+        handle.refresh(Duration::from_secs(2)).await;
+        scanner.await.unwrap();
+        assert_eq!(handle.generation.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn redact_query_keeps_names_drops_values() {
         use super::redact_query;

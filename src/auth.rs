@@ -4,7 +4,7 @@
 //! attempts in constant time, locks out brute force, and persists authorized
 //! device identities to disk.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -217,12 +217,32 @@ pub struct AuthState {
     max_attempts: AtomicU32,
 }
 
+/// One authorized device, as one record.
+///
+/// Authorization, display name, and access scope used to live in three
+/// separate maps keyed by the same node id — which let them drift apart (a
+/// revoked device could leave a stale scope behind on disk). Keeping one
+/// record per authorized identity makes "authorized implies has a scope" the
+/// only representable state.
+#[derive(Debug, Clone)]
+struct Device {
+    /// Display-only name; `None` means "use `default_device_name`".
+    name: Option<String>,
+    scope: Scope,
+}
+
+impl Device {
+    fn new(scope: Scope) -> Self {
+        Self { name: None, scope }
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     pending: Option<PendingToken>,
-    authenticated: HashSet<EndpointId>,
-    /// Display-only names for authorized devices.
-    names: HashMap<EndpointId, String>,
+    /// Every authorized device, keyed by its node id. This is the single
+    /// source of truth for authorization, names, and scopes.
+    devices: BTreeMap<EndpointId, Device>,
     /// Outstanding one-time invitations, keyed by their token (hex).
     invitations: HashMap<String, Invitation>,
     failed_attempts: u32,
@@ -232,12 +252,40 @@ struct Inner {
     /// to resurrect (startup mints fresh), which matches the design where a
     /// restart invalidates in-memory pairing state.
     revoked: HashMap<EndpointId, u64>,
-    /// Per-device access scopes. A device absent from this map has
-    /// [`Scope::All`]. Persisted to `device_scopes` alongside the authorized
-    /// set, so a restart keeps every device's restriction.
-    scopes: HashMap<EndpointId, Scope>,
     /// Next token generation counter, bumped on every mint.
     next_generation: u64,
+}
+
+/// The three on-disk views of the same device set, derived from
+/// [`Inner::devices`] together so one mutation can never persist a
+/// half-updated combination.
+struct DeviceStore {
+    authorized: Vec<String>,
+    names: HashMap<String, String>,
+    scopes: HashMap<String, Scope>,
+}
+
+impl Inner {
+    fn snapshot(&self) -> DeviceStore {
+        DeviceStore {
+            authorized: self.devices.keys().map(ToString::to_string).collect(),
+            names: self
+                .devices
+                .iter()
+                .filter_map(|(id, device)| {
+                    device
+                        .name
+                        .as_ref()
+                        .map(|name| (id.to_string(), name.clone()))
+                })
+                .collect(),
+            scopes: self
+                .devices
+                .iter()
+                .map(|(id, device)| (id.to_string(), device.scope.clone()))
+                .collect(),
+        }
+    }
 }
 
 /// Credentials revoked along with a device: the generation of the pairing
@@ -296,25 +344,35 @@ impl AuthState {
         scopes_path: std::path::PathBuf,
         max_attempts: u32,
     ) -> Result<Self> {
-        let authenticated = load_authorized(&store_path);
-        let mut names = load_names(&names_path);
-        // Drop names for devices that are no longer authorized.
-        names.retain(|id, _| authenticated.contains(id));
-        let scopes = load_scopes(&scopes_path);
+        // The authorized set is the trust anchor: names and scopes for a node
+        // that is not in it are ignored (and dropped on the next write) so a
+        // removed device can never retain a stale grant.
+        let mut devices: BTreeMap<EndpointId, Device> = load_authorized(&store_path)
+            .into_iter()
+            .map(|id| (id, Device::new(Scope::All)))
+            .collect();
+        for (id, name) in load_names(&names_path) {
+            if let Some(device) = devices.get_mut(&id) {
+                device.name = Some(name);
+            }
+        }
+        for (id, scope) in load_scopes(&scopes_path) {
+            if let Some(device) = devices.get_mut(&id) {
+                device.scope = scope;
+            }
+        }
         tracing::info!(
             "loaded {} authorized node(s) from {}",
-            authenticated.len(),
+            devices.len(),
             store_path.display()
         );
         Ok(Self {
             inner: Mutex::new(Inner {
                 pending: None,
-                authenticated,
-                names,
+                devices,
                 invitations: HashMap::new(),
                 failed_attempts: 0,
                 revoked: HashMap::new(),
-                scopes,
                 next_generation: 0,
             }),
             store_path,
@@ -352,7 +410,7 @@ impl AuthState {
         self.inner
             .lock()
             .expect("auth state poisoned")
-            .authenticated
+            .devices
             .len()
     }
 
@@ -361,10 +419,24 @@ impl AuthState {
         self.inner
             .lock()
             .expect("auth state poisoned")
-            .authenticated
-            .iter()
+            .devices
+            .keys()
             .copied()
             .collect()
+    }
+
+    /// Persist all three views of the device set, warning (never failing) on
+    /// a write error: the in-memory state is authoritative for this process.
+    fn persist_devices(&self, store: &DeviceStore, action: &str) {
+        if let Err(err) = save_authorized(&self.store_path, &store.authorized) {
+            tracing::warn!("failed to persist authorized nodes after {action}: {err:#}");
+        }
+        if let Err(err) = save_names(&self.names_path, &store.names) {
+            tracing::warn!("failed to persist device names after {action}: {err:#}");
+        }
+        if let Err(err) = save_scopes(&self.scopes_path, &store.scopes) {
+            tracing::warn!("failed to persist device scopes after {action}: {err:#}");
+        }
     }
 
     /// Remove `node` from the authorized set and persist the change.
@@ -375,20 +447,11 @@ impl AuthState {
     /// can never let a revoked device keep access; the warning signals that the
     /// change may not survive a restart.
     pub fn revoke(&self, node: EndpointId) -> bool {
-        let (entries, names, scopes): (
-            Vec<String>,
-            HashMap<String, String>,
-            HashMap<String, Scope>,
-        ) = {
+        let store = {
             let mut inner = self.inner.lock().expect("auth state poisoned");
-            if !inner.authenticated.remove(&node) {
+            if inner.devices.remove(&node).is_none() {
                 return false;
             }
-            inner.names.remove(&node);
-            // The scope belongs to the identity, not the device record: drop it
-            // with the device so a restart cannot resurrect a restriction (or,
-            // worse, leave a stale grant behind for a re-paired device).
-            inner.scopes.remove(&node);
             // Revocation must not be reversible by the revoked party: mark the
             // node with the current token generation, so the still-live
             // multi-use token no longer re-binds it. A token minted *after*
@@ -398,36 +461,10 @@ impl AuthState {
             if let Some(generation) = inner.pending.as_ref().map(|p| p.generation) {
                 inner.revoked.insert(node, generation);
             }
-            (
-                inner
-                    .authenticated
-                    .iter()
-                    .map(|id| id.to_string())
-                    .collect(),
-                inner
-                    .names
-                    .iter()
-                    .map(|(id, n)| (id.to_string(), n.clone()))
-                    .collect(),
-                inner
-                    .scopes
-                    .iter()
-                    .map(|(id, s)| (id.to_string(), s.clone()))
-                    .collect(),
-            )
+            inner.snapshot()
         };
-        match save_authorized(&self.store_path, &entries) {
-            Ok(()) => tracing::info!(node = %node.fmt_short(), "revoked authorized device"),
-            Err(err) => {
-                tracing::warn!("failed to persist authorized nodes after revoke: {err:#}")
-            }
-        }
-        if let Err(err) = save_names(&self.names_path, &names) {
-            tracing::warn!("failed to persist device names after revoke: {err:#}");
-        }
-        if let Err(err) = save_scopes(&self.scopes_path, &scopes) {
-            tracing::warn!("failed to persist device scopes after revoke: {err:#}");
-        }
+        self.persist_devices(&store, "revoke");
+        tracing::info!(node = %node.fmt_short(), "revoked authorized device");
         true
     }
 
@@ -436,40 +473,28 @@ impl AuthState {
     /// An empty name clears it, so the default (`device-<hex>`) is shown again.
     pub fn set_device_name(&self, node: EndpointId, name: &str) -> Result<()> {
         let sanitized = sanitize_device_name(name);
-        let names: HashMap<String, String> = {
+        let store = {
             let mut inner = self.inner.lock().expect("auth state poisoned");
-            if !inner.authenticated.contains(&node) {
+            let Some(device) = inner.devices.get_mut(&node) else {
                 anyhow::bail!("device {} is not authorized", node.fmt_short());
-            }
-            match sanitized {
-                Some(name) => {
-                    inner.names.insert(node, name);
-                }
-                None => {
-                    inner.names.remove(&node);
-                }
-            }
-            inner
-                .names
-                .iter()
-                .map(|(id, n)| (id.to_string(), n.clone()))
-                .collect()
+            };
+            device.name = sanitized;
+            inner.snapshot()
         };
-        save_names(&self.names_path, &names)
+        save_names(&self.names_path, &store.names)
     }
 
     /// Every authorized device with a resolved, never-empty display name.
     pub fn device_infos(&self) -> Vec<DeviceInfo> {
         let inner = self.inner.lock().expect("auth state poisoned");
         let mut devices: Vec<DeviceInfo> = inner
-            .authenticated
+            .devices
             .iter()
-            .map(|id| DeviceInfo {
+            .map(|(id, device)| DeviceInfo {
                 node_id: *id,
-                name: inner
-                    .names
-                    .get(id)
-                    .cloned()
+                name: device
+                    .name
+                    .clone()
                     .unwrap_or_else(|| default_device_name(*id)),
             })
             .collect();
@@ -578,7 +603,7 @@ impl AuthState {
     pub fn authenticate(&self, node: EndpointId, presented: &str) -> BindOutcome {
         let mut inner = self.inner.lock().expect("auth state poisoned");
 
-        if inner.authenticated.contains(&node) {
+        if inner.devices.contains_key(&node) {
             return BindOutcome::AlreadyAuthorized;
         }
 
@@ -608,14 +633,9 @@ impl AuthState {
                 return BindOutcome::NoActiveToken;
             }
             let scope = pending.scope.clone();
-            let (entries, scopes) = Self::authorize(&mut inner, node, scope);
+            let store = Self::authorize(&mut inner, node, scope);
             drop(inner);
-            if let Err(err) = save_authorized(&self.store_path, &entries) {
-                tracing::warn!("failed to persist authorized nodes: {err:#}");
-            }
-            if let Err(err) = save_scopes(&self.scopes_path, &scopes) {
-                tracing::warn!("failed to persist device scopes: {err:#}");
-            }
+            self.persist_devices(&store, "authorization");
             return BindOutcome::Bound;
         }
 
@@ -633,19 +653,14 @@ impl AuthState {
         }
         if let Some((token_hex, created_by, scope)) = matched {
             inner.invitations.remove(&token_hex);
-            let (entries, scopes) = Self::authorize(&mut inner, node, scope);
+            let store = Self::authorize(&mut inner, node, scope);
             tracing::info!(
                 node = %node.fmt_short(),
                 inviter = %created_by.fmt_short(),
                 "device authorized via one-time invitation"
             );
             drop(inner);
-            if let Err(err) = save_authorized(&self.store_path, &entries) {
-                tracing::warn!("failed to persist authorized nodes: {err:#}");
-            }
-            if let Err(err) = save_scopes(&self.scopes_path, &scopes) {
-                tracing::warn!("failed to persist device scopes: {err:#}");
-            }
+            self.persist_devices(&store, "invitation authorization");
             return BindOutcome::BoundViaInvitation;
         }
 
@@ -668,30 +683,15 @@ impl AuthState {
         }
     }
 
-    /// Insert `node` into the authorized set (the caller holds the lock), reset
-    /// the failure counter, record its scope, and return the entries to persist.
-    fn authorize(
-        inner: &mut Inner,
-        node: EndpointId,
-        scope: Scope,
-    ) -> (Vec<String>, HashMap<String, Scope>) {
-        inner.authenticated.insert(node);
+    /// Authorize `node` with `scope` (the caller holds the lock), reset the
+    /// failure counter, and return the store snapshot to persist.
+    fn authorize(inner: &mut Inner, node: EndpointId, scope: Scope) -> DeviceStore {
+        inner.devices.insert(node, Device::new(scope));
         // The node is authorized again; the revocation marker is moot (and
         // would otherwise grow without bound).
         inner.revoked.remove(&node);
         inner.failed_attempts = 0;
-        inner.scopes.insert(node, scope);
-        let entries = inner
-            .authenticated
-            .iter()
-            .map(|id| id.to_string())
-            .collect();
-        let scopes = inner
-            .scopes
-            .iter()
-            .map(|(id, s)| (id.to_string(), s.clone()))
-            .collect();
-        (entries, scopes)
+        inner.snapshot()
     }
 
     /// Whether a connection from `node` may use the serve ALPN.
@@ -699,8 +699,8 @@ impl AuthState {
         self.inner
             .lock()
             .expect("auth state poisoned")
-            .authenticated
-            .contains(&node)
+            .devices
+            .contains_key(&node)
     }
 
     /// The scope a device was granted. Defaults to [`Scope::All`] for devices
@@ -709,9 +709,9 @@ impl AuthState {
         self.inner
             .lock()
             .expect("auth state poisoned")
-            .scopes
+            .devices
             .get(&node)
-            .cloned()
+            .map(|device| device.scope.clone())
             .unwrap_or(Scope::All)
     }
 
@@ -726,27 +726,23 @@ impl AuthState {
     /// persisted, so it survives a restart. A device can never change its own
     /// scope — this is reachable only from the owner's CLI.
     pub fn set_scope(&self, node: EndpointId, scope: Scope) -> Result<()> {
-        let scopes: HashMap<String, Scope> = {
+        let store = {
             let mut inner = self.inner.lock().expect("auth state poisoned");
-            if !inner.authenticated.contains(&node) {
+            let Some(device) = inner.devices.get_mut(&node) else {
                 anyhow::bail!("device {} is not authorized", node.fmt_short());
-            }
-            inner.scopes.insert(node, scope);
-            inner
-                .scopes
-                .iter()
-                .map(|(id, s)| (id.to_string(), s.clone()))
-                .collect()
+            };
+            device.scope = scope;
+            inner.snapshot()
         };
-        save_scopes(&self.scopes_path, &scopes)
+        save_scopes(&self.scopes_path, &store.scopes)
     }
 }
 
-fn load_authorized(path: &Path) -> HashSet<EndpointId> {
+fn load_authorized(path: &Path) -> BTreeSet<EndpointId> {
     let Ok(content) = std::fs::read_to_string(path) else {
-        return HashSet::new();
+        return BTreeSet::new();
     };
-    let mut set = HashSet::new();
+    let mut set = BTreeSet::new();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -921,12 +917,10 @@ mod tests {
         AuthState {
             inner: Mutex::new(Inner {
                 pending: None,
-                authenticated: HashSet::new(),
-                names: HashMap::new(),
+                devices: BTreeMap::new(),
                 invitations: HashMap::new(),
                 failed_attempts: 0,
                 revoked: HashMap::new(),
-                scopes: HashMap::new(),
                 next_generation: 0,
             }),
             store_path: std::env::temp_dir().join(format!("raemote-test-{name}")),
@@ -1683,5 +1677,66 @@ mod tests {
         .unwrap();
         assert_eq!(reloaded.scope_for(node(1)), ports_scope(&[3000, 8080]));
         assert_eq!(reloaded.scope_for(node(2)), Scope::All);
+    }
+
+    #[test]
+    fn stale_device_files_for_unauthorized_nodes_are_ignored_and_dropped() {
+        let state = test_state("stale-device-files");
+        // The authorized set is the source of truth: a name/scope line for a
+        // node that is not authorized must be ignored on load, not resurrected.
+        let leftover = node(9);
+        std::fs::write(&state.store_path, format!("{}\n", node(1))).unwrap();
+        std::fs::write(
+            &state.names_path,
+            format!("\"{}\" = \"Kept\"\n\"{}\" = \"Ghost\"\n", node(1), leftover),
+        )
+        .unwrap();
+        std::fs::write(
+            &state.scopes_path,
+            format!("{} 3000\n{} 8080\n", node(1), leftover),
+        )
+        .unwrap();
+
+        let loaded = AuthState::load_at(
+            state.store_path.clone(),
+            state.names_path.clone(),
+            state.scopes_path.clone(),
+            3,
+        )
+        .unwrap();
+        assert!(loaded.is_authorized(node(1)));
+        assert!(!loaded.is_authorized(leftover));
+        // No stale grant for a node that is not authorized.
+        assert_eq!(loaded.scope_for(leftover), Scope::All);
+
+        // The next write drops the stale lines from disk as well.
+        loaded.set_scope(node(1), ports_scope(&[3000])).unwrap();
+        loaded.set_device_name(node(1), "Kept").unwrap();
+        let scopes = std::fs::read_to_string(&state.scopes_path).unwrap();
+        assert!(!scopes.contains(&leftover.to_string()), "{scopes}");
+        let names = std::fs::read_to_string(&state.names_path).unwrap();
+        assert!(!names.contains(&leftover.to_string()), "{names}");
+    }
+
+    #[test]
+    fn reauthorizing_after_revocation_uses_the_new_token_scope() {
+        let state = test_state("reauth-scope");
+        let narrow = state.mint_token_with(Duration::from_secs(60), None, ports_scope(&[3000]));
+        assert_eq!(
+            state.authenticate(node(1), &narrow.token_hex),
+            BindOutcome::Bound
+        );
+        assert_eq!(state.scope_for(node(1)), ports_scope(&[3000]));
+        assert!(state.revoke(node(1)));
+
+        // A fresh token minted after the revocation is a new capability, and
+        // the device gets exactly that token's scope — never the old one.
+        let wide = state.mint_token_with(Duration::from_secs(60), None, ports_scope(&[8080]));
+        assert_eq!(
+            state.authenticate(node(1), &wide.token_hex),
+            BindOutcome::Bound
+        );
+        assert_eq!(state.scope_for(node(1)), ports_scope(&[8080]));
+        assert!(!state.can_access_port(node(1), 3000));
     }
 }

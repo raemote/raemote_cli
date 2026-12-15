@@ -2449,51 +2449,9 @@ fn cmd_config_show() -> Result<()> {
 fn cmd_config_get(key: &str) -> Result<()> {
     let path = config::config_path(None)?;
     let cfg = config::load(&path)?;
-    let value = match key {
-        "name" => Some(cfg.name.clone().unwrap_or_default()),
-        "bind.token_ttl_secs" => Some(cfg.bind.token_ttl_secs.to_string()),
-        "bind.max_failed_attempts" => Some(cfg.bind.max_failed_attempts.to_string()),
-        "bind.max_concurrent_connections" => Some(cfg.bind.max_concurrent_connections.to_string()),
-        "bind.allow_invites" => Some(cfg.bind.allow_invites.to_string()),
-        "bind.invite_ttl_secs" => Some(cfg.bind.invite_ttl_secs.to_string()),
-        "bind.max_pending_invites" => Some(cfg.bind.max_pending_invites.to_string()),
-        "bind.allow_ports" => Some(
-            cfg.bind
-                .allow_ports
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        ),
-        "serve.max_concurrent_streams" => Some(cfg.serve.max_concurrent_streams.to_string()),
-        "serve.rate_limit.refill" => Some(cfg.serve.rate_limit.refill.to_string()),
-        "serve.rate_limit.interval_ms" => Some(cfg.serve.rate_limit.interval_ms.to_string()),
-        "serve.rate_limit.max" => Some(cfg.serve.rate_limit.max.to_string()),
-        "sshd.enabled" => Some(cfg.sshd.enabled.to_string()),
-        "sshd.port" => Some(cfg.sshd.port.to_string()),
-        "network.proxy" => Some(cfg.network.proxy.clone().unwrap_or_default()),
-        "network.relay_url" => Some(cfg.network.relay_url.clone().unwrap_or_default()),
-        "network.min_relay_protocol_version" => {
-            Some(cfg.network.min_relay_protocol_version.to_string())
-        }
-        "discovery.loopback_only" => Some(cfg.discovery.loopback_only.to_string()),
-        "discovery.include_unattributed" => Some(cfg.discovery.include_unattributed.to_string()),
-        "watchdog.enabled" => Some(cfg.watchdog.enabled.to_string()),
-        "watchdog.warn_threshold" => Some(cfg.watchdog.warn_threshold.to_string()),
-        "watchdog.offline_secs" => Some(cfg.watchdog.offline_secs.to_string()),
-        "watchdog.cooldown_secs" => Some(cfg.watchdog.cooldown_secs.to_string()),
-        "watchdog.max_cooldown_secs" => Some(cfg.watchdog.max_cooldown_secs.to_string()),
-        "push.enabled" => Some(cfg.push.enabled.to_string()),
-        "push.relay_url" => Some(cfg.push.relay_url.clone()),
-        "push.server_token" => Some(config::secret_state(&cfg.push.server_token).to_string()),
-        "push.server_id" => Some(cfg.push.server_id.clone()),
-        "push.request_timeout_secs" => Some(cfg.push.request_timeout_secs.to_string()),
-        "push.allow_insecure_loopback" => Some(cfg.push.allow_insecure_loopback.to_string()),
-        _ => None,
-    };
-    match value {
-        Some(v) => {
-            println!("{v}");
+    match cfg.get_key(key) {
+        Some(value) => {
+            println!("{value}");
             Ok(())
         }
         None => Err(anyhow::anyhow!("unknown key: {key}")),
@@ -2503,115 +2461,9 @@ fn cmd_config_get(key: &str) -> Result<()> {
 async fn cmd_config_set(key: &str, value: &str) -> Result<()> {
     let path = config::config_path(None)?;
     let mut cfg = config::load(&path)?;
-    match key {
-        "name" => {
-            cfg.name = (!value.trim().is_empty()).then(|| value.to_string());
-        }
-        "bind.token_ttl_secs" => {
-            cfg.bind.token_ttl_secs = value.parse().context("invalid value")?;
-        }
-        "bind.max_failed_attempts" => {
-            cfg.bind.max_failed_attempts = value.parse().context("invalid value")?;
-        }
-        "bind.max_concurrent_connections" => {
-            cfg.bind.max_concurrent_connections = value.parse().context("invalid value")?;
-        }
-        "bind.allow_invites" => {
-            cfg.bind.allow_invites = value.parse().context("invalid value")?;
-        }
-        "bind.invite_ttl_secs" => {
-            cfg.bind.invite_ttl_secs = value.parse().context("invalid value")?;
-        }
-        "bind.max_pending_invites" => {
-            cfg.bind.max_pending_invites = value.parse().context("invalid value")?;
-        }
-        "bind.allow_ports" => {
-            // Empty clears the default (every app); otherwise a comma list.
-            cfg.bind.allow_ports = if value.trim().is_empty() {
-                Vec::new()
-            } else {
-                value
-                    .split(',')
-                    .map(|port| {
-                        port.trim()
-                            .parse::<u16>()
-                            .with_context(|| format!("invalid port {port:?}"))
-                    })
-                    .collect::<Result<Vec<u16>, _>>()?
-            };
-        }
-        "serve.max_concurrent_streams" => {
-            cfg.serve.max_concurrent_streams = value.parse().context("invalid value")?;
-        }
-        "serve.rate_limit.refill" => {
-            cfg.serve.rate_limit.refill = value.parse().context("invalid value")?;
-        }
-        "serve.rate_limit.interval_ms" => {
-            cfg.serve.rate_limit.interval_ms = value.parse().context("invalid value")?;
-        }
-        "serve.rate_limit.max" => {
-            cfg.serve.rate_limit.max = value.parse().context("invalid value")?;
-        }
-        "sshd.enabled" => {
-            cfg.sshd.enabled = value.parse().context("invalid value")?;
-        }
-        "sshd.port" => {
-            cfg.sshd.port = value.parse().context("invalid value")?;
-        }
-        "discovery.loopback_only" => {
-            cfg.discovery.loopback_only = value.parse().context("invalid value")?;
-        }
-        "discovery.include_unattributed" => {
-            cfg.discovery.include_unattributed = value.parse().context("invalid value")?;
-        }
-        "network.proxy" => {
-            cfg.network.proxy = (!value.is_empty()).then(|| value.to_string());
-        }
-        "network.relay_url" => {
-            cfg.network.relay_url = (!value.is_empty()).then(|| value.to_string());
-        }
-        "network.min_relay_protocol_version" => {
-            cfg.network.min_relay_protocol_version = value.parse().map_err(anyhow::Error::msg)?;
-        }
-        "watchdog.enabled" => {
-            cfg.watchdog.enabled = value.parse().context("invalid value")?;
-        }
-        "watchdog.warn_threshold" => {
-            cfg.watchdog.warn_threshold = value.parse().context("invalid value")?;
-        }
-        "watchdog.offline_secs" => {
-            cfg.watchdog.offline_secs = value.parse().context("invalid value")?;
-        }
-        "watchdog.cooldown_secs" => {
-            cfg.watchdog.cooldown_secs = value.parse().context("invalid value")?;
-        }
-        "watchdog.max_cooldown_secs" => {
-            cfg.watchdog.max_cooldown_secs = value.parse().context("invalid value")?;
-        }
-        "push.enabled" => {
-            cfg.push.enabled = value.parse().context("invalid value")?;
-        }
-        "push.relay_url" => {
-            cfg.push.relay_url = value.to_string();
-        }
-        "push.server_token" => {
-            cfg.push.server_token = value.to_string();
-        }
-        "push.server_id" => {
-            cfg.push.server_id = value.to_string();
-        }
-        "push.request_timeout_secs" => {
-            cfg.push.request_timeout_secs = value.parse().context("invalid value")?;
-        }
-        "push.allow_insecure_loopback" => {
-            cfg.push.allow_insecure_loopback = value.parse().context("invalid value")?;
-        }
-        _ => return Err(anyhow::anyhow!("unknown key: {key}")),
-    }
+    cfg.set_key(key, value)?;
     config::validate(&cfg)?;
-    let dir = config::ensure_config_dir()?;
-    let config_path = dir.join("config.toml");
-    config::save(&cfg, &config_path)?;
+    config::save(&cfg, &path)?;
     println!("set {key} = {value}");
 
     // Auto-reload if daemon is running

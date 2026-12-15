@@ -17,7 +17,7 @@ use crate::bind::{BIND_ALPN, BindHandler};
 use crate::catalog::Catalog;
 use crate::config::{self, Config};
 use crate::discovery::{self, DiscoveryEngine};
-use crate::http::{AppState, SERVE_ALPN, ServeHandler};
+use crate::http::{AppState, DiscoveryHandle, SERVE_ALPN, ServeHandler};
 use crate::ipc::unix::IpcHandler;
 use crate::ipc::{
     self, AppInfoResponse, DiscoverReportResponse, ReloadResponse, Request, Response,
@@ -37,8 +37,7 @@ struct DaemonState {
     config: Arc<RwLock<Config>>,
     config_generation: Arc<AtomicU64>,
     catalog: Arc<RwLock<Catalog>>,
-    catalog_generation: Arc<AtomicU64>,
-    discovery_trigger: Arc<Notify>,
+    discovery: DiscoveryHandle,
     auth: Arc<AuthState>,
     /// The live endpoint (replaced in place by the watchdog), shared so status
     /// always reports the running node.
@@ -161,28 +160,16 @@ impl IpcHandler for DaemonState {
                 allow_ports,
                 full_access,
             } => {
-                let (default_ttl, fixed, pinned_ports) = {
+                let (default_ttl, fixed, config_scope, scope) = {
                     let cfg = self.config.read().expect("config poisoned");
                     (
                         cfg.bind.token_ttl_secs,
                         cfg.bind.token.clone(),
-                        cfg.bind.allow_ports.clone(),
+                        cfg.bind.default_scope(),
+                        cfg.bind.link_scope(allow_ports, full_access),
                     )
                 };
                 let ttl = Duration::from_secs(ttl_secs.unwrap_or(default_ttl));
-                // Precedence: an explicit --ports, then an explicit --all,
-                // then the configured bind.allow_ports default, then full
-                // access (both when the config default is empty).
-                let config_scope = scope_from_ports(if pinned_ports.is_empty() {
-                    None
-                } else {
-                    Some(pinned_ports)
-                });
-                let scope = match (allow_ports, full_access) {
-                    (Some(ports), _) => scope_from_ports(Some(ports)),
-                    (None, true) => crate::auth::Scope::All,
-                    (None, false) => config_scope.clone(),
-                };
                 // A pinned link has the same value after a restart, so the
                 // config scope (applied at startup) is what will actually
                 // survive: warn when an ad-hoc restriction would be lost.
@@ -255,27 +242,14 @@ impl IpcHandler for DaemonState {
                     if let Err(e) = config::validate(&new_cfg) {
                         return Response::Error(format!("config validation failed: {e}"));
                     }
-                    // Check restart-required fields.
-                    let mut restart_required = Vec::new();
-                    {
+                    // Report fields whose change only applies after a restart.
+                    let restart_required: Vec<String> = {
                         let cfg = self.config.read().expect("config poisoned");
-                        if cfg.network.relay_url != new_cfg.network.relay_url {
-                            restart_required.push("network.relay_url".into());
-                        }
-                        if cfg.network.min_relay_protocol_version
-                            != new_cfg.network.min_relay_protocol_version
-                        {
-                            restart_required.push("network.min_relay_protocol_version".into());
-                        }
-                        if cfg.network.proxy != new_cfg.network.proxy {
-                            restart_required.push("network.proxy".into());
-                        }
-                        if cfg.bind.max_concurrent_connections
-                            != new_cfg.bind.max_concurrent_connections
-                        {
-                            restart_required.push("bind.max_concurrent_connections".into());
-                        }
-                    }
+                        cfg.restart_required_fields(&new_cfg)
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect()
+                    };
                     // Apply hot-reloadable fields.
                     {
                         let mut cfg = self.config.write().expect("config poisoned");
@@ -290,7 +264,7 @@ impl IpcHandler for DaemonState {
                     );
                     self.config_generation.fetch_add(1, Ordering::Relaxed);
                     // Rebuild catalog + rescan so manual/discovery changes apply.
-                    self.discovery_trigger.notify_one();
+                    self.discovery.trigger.notify_one();
                     // The entitlement refresh loop may be sleeping on the old
                     // interval (or push may have just been enabled). Refresh
                     // in the background so `reload` stays fast even when the
@@ -376,28 +350,14 @@ impl IpcHandler for DaemonState {
             Request::ListApps => Response::Apps(self.apps_snapshot()),
             Request::DiscoverReport => {
                 // Same scan-and-wait as DiscoverNow, plus the skip report.
-                let before = self.catalog_generation.load(Ordering::Relaxed);
-                self.discovery_trigger.notify_one();
-                let deadline = Instant::now() + DISCOVER_NOW_TIMEOUT;
-                while self.catalog_generation.load(Ordering::Relaxed) == before
-                    && Instant::now() < deadline
-                {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
+                self.discovery.refresh(DISCOVER_NOW_TIMEOUT).await;
                 Response::DiscoverReport(DiscoverReportResponse {
                     apps: self.apps_snapshot(),
                     skipped: self.last_scan.read().expect("last_scan poisoned").clone(),
                 })
             }
             Request::DiscoverNow => {
-                let before = self.catalog_generation.load(Ordering::Relaxed);
-                self.discovery_trigger.notify_one();
-                let deadline = Instant::now() + DISCOVER_NOW_TIMEOUT;
-                while self.catalog_generation.load(Ordering::Relaxed) == before
-                    && Instant::now() < deadline
-                {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
+                self.discovery.refresh(DISCOVER_NOW_TIMEOUT).await;
                 Response::Apps(self.apps_snapshot())
             }
             Request::Shutdown => {
@@ -538,12 +498,7 @@ pub async fn run() -> Result<()> {
     // `bind.allow_ports` is the default scope for every link this daemon
     // mints (pinned or not); an explicit `raemote pair --ports`/`--all`
     // overrides it per link.
-    let startup_scope = if cfg.bind.allow_ports.is_empty() {
-        crate::auth::Scope::All
-    } else {
-        crate::auth::scope_from_ports(Some(cfg.bind.allow_ports.clone()))
-    };
-    let token = auth.mint_token_with(ttl, cfg.bind.token.as_deref(), startup_scope);
+    let token = auth.mint_token_with(ttl, cfg.bind.token.as_deref(), cfg.bind.default_scope());
 
     let config = Arc::new(RwLock::new(cfg));
     let config_generation = Arc::new(AtomicU64::new(0));
@@ -553,8 +508,10 @@ pub async fn run() -> Result<()> {
         Catalog::rebuild(&cfg.apps, &[])
     };
     let catalog = Arc::new(RwLock::new(initial_catalog));
-    let catalog_generation = Arc::new(AtomicU64::new(0));
-    let discovery_trigger = Arc::new(Notify::new());
+    let discovery = DiscoveryHandle {
+        trigger: Arc::new(Notify::new()),
+        generation: Arc::new(AtomicU64::new(0)),
+    };
     let active_connections = Arc::new(AtomicUsize::new(0));
     // Shared with the serve handler: one limiter per device identity, dropped
     // when that device is revoked.
@@ -572,10 +529,7 @@ pub async fn run() -> Result<()> {
             config.clone(),
             catalog.clone(),
             endpoint.id(),
-            Some(crate::http::DiscoveryHandle {
-                trigger: discovery_trigger.clone(),
-                generation: catalog_generation.clone(),
-            }),
+            Some(discovery.clone()),
         )
         .with_push(push.clone())
         .with_config_path(config_path.clone()),
@@ -686,9 +640,9 @@ pub async fn run() -> Result<()> {
     let discovery_engine = DiscoveryEngine::new(
         config.clone(),
         catalog.clone(),
-        discovery_trigger.clone(),
+        discovery.trigger.clone(),
         shutdown.clone(),
-        catalog_generation.clone(),
+        discovery.generation.clone(),
         last_scan.clone(),
     );
     let discovery_handle = tokio::spawn(discovery_engine.run());
@@ -714,8 +668,7 @@ pub async fn run() -> Result<()> {
         config,
         config_generation,
         catalog,
-        catalog_generation,
-        discovery_trigger,
+        discovery,
         auth,
         endpoints,
         active_connections,

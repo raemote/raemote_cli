@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use super::envelope::{PushEnvironment, b64_decode, decode_key, validate_key_id};
+use super::envelope::{PushEnvironment, decode_key, validate_key_id};
 
 /// How long a previous key is kept after rotation.
 pub const KEY_GRACE_SECS: u64 = 24 * 60 * 60;
@@ -239,34 +239,6 @@ impl PushRegistry {
         out.sort_by_key(|(node, _)| node.to_string());
         out
     }
-}
-
-/// Validate a relay registration response's key material.
-pub fn validate_key_material(key_id: &str, key: &str) -> Result<()> {
-    validate_key_id(key_id)?;
-    decode_key(key)?;
-    Ok(())
-}
-
-/// Decode a base64url key from JSON (used by callers that only store strings).
-pub fn key_bytes(key: &str) -> Result<[u8; 32]> {
-    decode_key(key)
-}
-
-/// Strict base64url decoding for a relay device id (opaque to the server).
-pub fn validate_device_id(device_id: &str) -> Result<()> {
-    if device_id.trim().is_empty() || device_id.len() > 128 {
-        bail!("invalid relay device id");
-    }
-    Ok(())
-}
-
-/// Re-export the environment spelling used by the wire format.
-pub use super::envelope::PushEnvironment as Environment;
-
-/// Decode a base64url value if a caller needs the raw bytes.
-pub fn decode_b64(value: &str) -> Result<Vec<u8>> {
-    b64_decode(value)
 }
 
 #[cfg(test)]

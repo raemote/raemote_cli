@@ -746,12 +746,34 @@ struct AppPorts {
 #[derive(Default)]
 struct PortsInner {
     /// Persisted assignments (all nodes' entries are preserved; only ours are
-    /// added or replaced).
+    /// added or replaced). This is the single source of truth for a key's
+    /// port; a live listener is one that is also in `live`.
     stored: HashMap<String, u16>,
-    /// Apps that have a live listener this run.
-    live: HashMap<String, u16>,
-    /// Every local port already taken by one of our listeners.
-    bound: HashSet<u16>,
+    /// Keys that have a live listener this run.
+    live: HashSet<String>,
+}
+
+impl PortsInner {
+    /// Whether one of our live listeners already holds `port`.
+    fn is_bound(&self, port: u16) -> bool {
+        self.live
+            .iter()
+            .any(|key| self.stored.get(key) == Some(&port))
+    }
+
+    /// Whether `port` belongs to a stored assignment for another key.
+    fn is_stored_for_other(&self, key: &str, port: u16) -> bool {
+        self.stored
+            .iter()
+            .any(|(other, &assigned)| other != key && assigned == port)
+    }
+
+    fn live_port(&self, key: &str) -> Option<u16> {
+        self.live
+            .contains(key)
+            .then(|| self.stored.get(key).copied())
+            .flatten()
+    }
 }
 
 /// A freshly bound app listener awaiting its accept loop: (app, port, socket).
@@ -784,9 +806,7 @@ impl AppPorts {
         self.inner
             .lock()
             .expect("ports poisoned")
-            .live
-            .get(&self.key(app))
-            .copied()
+            .live_port(&self.key(app))
     }
 
     /// Give every app in `apps` a listener (allocating and persisting ports as
@@ -832,14 +852,13 @@ impl AppPorts {
             let mut inner = self.inner.lock().expect("ports poisoned");
             for app in apps {
                 let key = self.key(&app.name);
-                if inner.live.contains_key(&key) {
+                if inner.live.contains(&key) {
                     continue;
                 }
                 let before = inner.stored.get(&key).copied();
-                let Some(listener) = self.assign(&mut inner, &key) else {
+                let Some((port, listener)) = self.assign(&mut inner, &key) else {
                     continue;
                 };
-                let port = inner.live[&key];
                 if before != Some(port) {
                     changed = true;
                 }
@@ -849,16 +868,11 @@ impl AppPorts {
                 .iter()
                 .filter_map(|app| {
                     inner
-                        .live
-                        .get(&self.key(&app.name))
-                        .map(|&port| (app.name.clone(), port))
+                        .live_port(&self.key(&app.name))
+                        .map(|port| (app.name.clone(), port))
                 })
                 .collect();
-            let stored = if changed {
-                Some(inner.stored.clone())
-            } else {
-                None
-            };
+            let stored = changed.then(|| inner.stored.clone());
             (map, stored)
         };
         if let Some(ports) = stored {
@@ -875,19 +889,28 @@ impl AppPorts {
     /// (previous) port is tried first for origin stability; otherwise the
     /// first free port in the range that collides with neither our listeners,
     /// the index, nor any other stored assignment is used.
-    fn assign(&self, inner: &mut PortsInner, key: &str) -> Option<std::net::TcpListener> {
-        let mut candidates = Vec::new();
-        if let Some(&stored) = inner.stored.get(key) {
-            candidates.push(stored);
-        }
-        for port in self.first..=self.last {
-            let foreign = inner.stored.values().any(|&other| other == port);
-            if port != self.index_port && !inner.bound.contains(&port) && !foreign {
-                candidates.push(port);
-            }
-        }
+    fn assign(
+        &self,
+        inner: &mut PortsInner,
+        key: &str,
+    ) -> Option<(u16, std::net::TcpListener)> {
+        let usable = |inner: &PortsInner, port: u16| {
+            port != self.index_port
+                && !inner.is_bound(port)
+                // A port stored for another key is reserved so two servers'
+                // apps can never end up sharing a loopback origin.
+                && !inner.is_stored_for_other(key, port)
+        };
+
+        let mut candidates: Vec<u16> = inner.stored.get(key).copied().into_iter().collect();
+        candidates.extend((self.first..=self.last).filter(|&port| {
+            // The key's own stored port was already added above; the range
+            // scan skips every stored assignment.
+            !inner.stored.values().any(|&assigned| assigned == port) && usable(inner, port)
+        }));
+
         for port in candidates {
-            if port == self.index_port || inner.bound.contains(&port) {
+            if !usable(inner, port) {
                 continue;
             }
             let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
@@ -896,12 +919,9 @@ impl AppPorts {
             if listener.set_nonblocking(true).is_err() {
                 continue;
             }
-            if inner.stored.get(key) != Some(&port) {
-                inner.stored.insert(key.to_string(), port);
-            }
-            inner.live.insert(key.to_string(), port);
-            inner.bound.insert(port);
-            return Some(listener);
+            inner.stored.insert(key.to_string(), port);
+            inner.live.insert(key.to_string());
+            return Some((port, listener));
         }
         None
     }
@@ -2042,6 +2062,86 @@ mod tests {
         assert_eq!(load_last_from(&path), Some(node(7)));
         assert_eq!(state.name.as_deref(), Some("Connect default"));
         assert!(state.servers.contains_key(&node(8).to_string()));
+    }
+
+    #[test]
+    fn app_ports_skip_the_index_port_and_switching_to_a_free_port_when_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.json");
+        let apps = || {
+            vec![
+                CatalogEntry {
+                    name: "alpha".to_string(),
+                    title: None,
+                    icon: None,
+                    port: 1,
+                },
+                CatalogEntry {
+                    name: "beta".to_string(),
+                    title: None,
+                    icon: None,
+                    port: 2,
+                },
+            ]
+        };
+
+        let mut ports = AppPorts::new(node(9), 23100, path.clone());
+        ports.first = 23100;
+        ports.last = 23103;
+        let (map, _listeners) = ports.assign_all(&apps());
+        assert_ne!(map["alpha"], 23100, "the index port is never assigned");
+        assert_ne!(map["alpha"], map["beta"]);
+
+        // Seed a stored port, then occupy it from "outside": the next run must
+        // fall back to a different free port and persist the new assignment.
+        let stored = map["alpha"];
+        drop(_listeners);
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", stored)).unwrap();
+        let mut ports2 = AppPorts::new(node(9), 23100, path.clone());
+        ports2.first = 23100;
+        ports2.last = 23105;
+        let (map2, _listeners2) = ports2.assign_all(&apps());
+        assert_ne!(map2["alpha"], stored);
+        assert_ne!(map2["alpha"], 23100);
+        let persisted = read_state(&path).unwrap();
+        assert_eq!(
+            persisted.ports.get(&format!("{}/alpha", node(9))),
+            Some(&map2["alpha"])
+        );
+        drop(occupied);
+    }
+
+    #[test]
+    fn app_ports_never_share_ports_even_if_the_state_file_collides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.json");
+        let mut state = ClientState::default();
+        state.ports.insert(format!("{}/alpha", node(9)), 23200);
+        state.ports.insert(format!("{}/beta", node(9)), 23200);
+        write_state(&path, &state).unwrap();
+
+        let apps = vec![
+            CatalogEntry {
+                name: "alpha".to_string(),
+                title: None,
+                icon: None,
+                port: 1,
+            },
+            CatalogEntry {
+                name: "beta".to_string(),
+                title: None,
+                icon: None,
+                port: 2,
+            },
+        ];
+        let mut ports = AppPorts::new(node(9), 23100, path);
+        ports.first = 23200;
+        ports.last = 23205;
+        let (map, _listeners) = ports.assign_all(&apps);
+        assert_ne!(map["alpha"], map["beta"]);
+        assert_eq!(ports.live_port("alpha"), Some(map["alpha"]));
+        assert_eq!(ports.live_port("beta"), Some(map["beta"]));
+        assert_eq!(ports.live_port("missing"), None);
     }
 
     #[test]
