@@ -20,7 +20,7 @@ use crate::auth::AuthState;
 use crate::catalog::Catalog;
 use crate::config::Config;
 
-use self::client::{Entitlement, RelayClient, RelayError};
+use self::client::{Entitlement, RelayClient, RelayError, Usage};
 use self::envelope::{
     DEFAULT_TTL_SECS, Envelope, EnvelopeAad, MAX_APNS_PAYLOAD_BYTES, MAX_TTL_SECS, MIN_TTL_SECS,
     NotifyTarget, Plaintext, PushEnvironment, b64_decode, b64_encode, decode_key,
@@ -458,6 +458,20 @@ impl PushService {
             relay_notified,
             warning,
         })
+    }
+
+    /// Today's notification quota usage for this server's account.
+    pub async fn usage(&self) -> std::result::Result<Usage, PushError> {
+        let client = self
+            .client()
+            .map_err(PushError::relay)?
+            .ok_or_else(|| {
+                PushError::new(
+                    PushErrorKind::Disabled,
+                    "push is disabled (set push.enabled = true)",
+                )
+            })?;
+        client.usage().await.map_err(PushError::relay)
     }
 
     /// Public view of one device's registration.

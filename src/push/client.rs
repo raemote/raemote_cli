@@ -65,7 +65,7 @@ pub struct PushReceipt {
 }
 
 /// Today's quota usage.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Usage {
     /// UTC day, `YYYY-MM-DD`.
     pub day: String,

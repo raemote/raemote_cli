@@ -552,6 +552,20 @@ async fn handle(
                 },
             );
         }
+        Endpoint::PushUsage => {
+            if method != Method::GET {
+                return Ok(method_not_allowed("use GET"));
+            }
+            let Some(push) = state.push.clone() else {
+                return Ok(push_unavailable());
+            };
+            return Ok(match push.usage().await {
+                Ok(usage) => {
+                    json_response(StatusCode::OK, serde_json::to_value(usage).unwrap_or_default())
+                }
+                Err(err) => push_error_response(&err),
+            });
+        }
         Endpoint::Catalog => {
             let resp = catalog(&state, &auth, node);
             tracing::info!(status = %resp.status(), "responding with catalog");
@@ -626,6 +640,7 @@ enum Endpoint {
     PushEnroll,
     PushCredential,
     PushTest,
+    PushUsage,
     Catalog,
     Discover,
     Info,
@@ -642,6 +657,7 @@ impl Endpoint {
             "/_hub/push/enroll" => Self::PushEnroll,
             "/_hub/push/credential" => Self::PushCredential,
             "/_hub/push/test" => Self::PushTest,
+            "/_hub/push/usage" => Self::PushUsage,
             "/_hub/catalog" => Self::Catalog,
             "/_hub/discover" => Self::Discover,
             "/_hub/info" => Self::Info,
@@ -1582,6 +1598,7 @@ mod tests {
             Some(Endpoint::PushCredential)
         );
         assert_eq!(Endpoint::parse("/_hub/push/test"), Some(Endpoint::PushTest));
+        assert_eq!(Endpoint::parse("/_hub/push/usage"), Some(Endpoint::PushUsage));
         assert_eq!(Endpoint::parse("/_hub/catalog"), Some(Endpoint::Catalog));
         assert_eq!(Endpoint::parse("/_hub/discover"), Some(Endpoint::Discover));
         assert_eq!(Endpoint::parse("/_hub/info"), Some(Endpoint::Info));
