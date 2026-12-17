@@ -46,6 +46,12 @@ enum Commands {
         /// Grant every app, overriding a configured `bind.allow_ports` default
         #[arg(long, conflicts_with = "ports")]
         all: bool,
+        /// Grant SSH shell access to devices that pair with this link
+        #[arg(long, conflicts_with = "no_ssh")]
+        ssh: bool,
+        /// Withhold SSH shell access for this link
+        #[arg(long, conflicts_with = "ssh")]
+        no_ssh: bool,
     },
     /// Pair with a server and browse its apps in a local web UI
     Connect {
@@ -211,7 +217,7 @@ enum DevicesCommands {
         /// The node id to revoke
         node_id: String,
     },
-    /// Change which apps a paired device may reach
+    /// Change which apps a paired device may reach and whether it may use SSH
     Access {
         /// The device node id
         node_id: String,
@@ -219,8 +225,14 @@ enum DevicesCommands {
         #[arg(long, value_name = "PORTS", value_delimiter = ',')]
         ports: Option<Vec<u16>>,
         /// Grant access to every app
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ports")]
         all: bool,
+        /// Grant SSH shell access
+        #[arg(long, conflicts_with = "no_ssh")]
+        ssh: bool,
+        /// Withhold SSH shell access
+        #[arg(long, conflicts_with = "ssh")]
+        no_ssh: bool,
     },
 }
 
@@ -375,7 +387,18 @@ async fn run(cli: Cli) -> Result<()> {
             ttl,
             ports,
             all,
-        } => cmd_pair(no_refresh, json, ttl, ports, all).await,
+            ssh,
+            no_ssh,
+        } => {
+            let allow_ssh = if ssh {
+                Some(true)
+            } else if no_ssh {
+                Some(false)
+            } else {
+                None
+            };
+            cmd_pair(no_refresh, json, ttl, ports, all, allow_ssh).await
+        }
         Commands::Connect {
             target,
             port,
@@ -415,7 +438,18 @@ async fn run(cli: Cli) -> Result<()> {
                 node_id,
                 ports,
                 all,
-            } => cmd_devices_access(&node_id, ports, all).await,
+                ssh,
+                no_ssh,
+            } => {
+                let allow_ssh = if ssh {
+                    Some(true)
+                } else if no_ssh {
+                    Some(false)
+                } else {
+                    None
+                };
+                cmd_devices_access(&node_id, ports, all, allow_ssh).await
+            }
         },
         Commands::Service { command } => match command {
             ServiceCommands::Install => cmd_service_install(),
@@ -947,6 +981,7 @@ async fn cmd_pair(
     ttl: Option<u64>,
     ports: Option<Vec<u16>>,
     all: bool,
+    allow_ssh: Option<bool>,
 ) -> Result<()> {
     if !daemon_running() {
         eprintln!("daemon is not running");
@@ -959,6 +994,7 @@ async fn cmd_pair(
             ttl_secs: ttl,
             allow_ports: ports,
             full_access: all,
+            allow_ssh,
         }
     };
     match ipc_request(req).await? {
@@ -982,6 +1018,7 @@ async fn cmd_pair(
                 );
             }
             println!("access  : {}", format_scope(&t.scope));
+            println!("ssh     : {}", if t.ssh { "granted" } else { "off" });
             println!("note    : one link can pair more than one device until it expires");
 
             // Render QR code
@@ -1070,11 +1107,12 @@ async fn cmd_devices_list(json: bool) -> Result<()> {
                 println!("{} paired device(s):", devices.len());
                 for device in &devices {
                     println!(
-                        "  {:<24} {}  [{}]{}",
+                        "  {:<24} {}  [{}]{} {}",
                         device.name,
                         device.node_id,
                         format_scope(&device.access),
-                        if device.push_registered { "  push" } else { "" }
+                        if device.push_registered { "  push" } else { "" },
+                        if device.ssh { "ssh" } else { "no-ssh" }
                     );
                 }
             }
@@ -1133,7 +1171,12 @@ async fn cmd_devices_revoke(node_id: &str) -> Result<()> {
     }
 }
 
-async fn cmd_devices_access(node_id: &str, ports: Option<Vec<u16>>, all: bool) -> Result<()> {
+async fn cmd_devices_access(
+    node_id: &str,
+    ports: Option<Vec<u16>>,
+    all: bool,
+    allow_ssh: Option<bool>,
+) -> Result<()> {
     if !daemon_running() {
         eprintln!("daemon is not running");
         std::process::exit(1);
@@ -1142,30 +1185,42 @@ async fn cmd_devices_access(node_id: &str, ports: Option<Vec<u16>>, all: bool) -
     if node_id.is_empty() {
         return Err(anyhow::anyhow!("no node id given"));
     }
-    // Exactly one of --ports or --all.
+    // Exactly one of --ports or --all, but either may be omitted when only
+    // changing the SSH grant.
     if all && ports.is_some() {
         return Err(anyhow::anyhow!("--all and --ports are mutually exclusive"));
     }
-    if !all && ports.is_none() {
+    if !all && ports.is_none() && allow_ssh.is_none() {
         return Err(anyhow::anyhow!(
-            "specify --ports <port,...> to restrict, or --all to grant every app"
+            "specify --ports <port,...>, --all, --ssh, or --no-ssh"
         ));
     }
     let scope = if all {
-        raemote::auth::Scope::All
+        Some(raemote::auth::Scope::All)
     } else {
-        raemote::auth::scope_from_ports(ports)
+        ports.map(|p| raemote::auth::scope_from_ports(Some(p)))
     };
     let allow_ports = scope
-        .ports()
+        .as_ref()
+        .and_then(|s| s.ports())
         .map(|set| set.iter().copied().collect::<Vec<u16>>());
+    let full_access = matches!(scope, Some(raemote::auth::Scope::All));
     let request = Request::SetDeviceAccess {
         node_id: node_id.to_string(),
         allow_ports,
+        full_access,
+        allow_ssh,
     };
     match ipc_request(request).await? {
         Response::Ok => {
-            println!("set access for {node_id} to: {}", format_scope(&scope));
+            let mut parts = Vec::new();
+            if let Some(scope) = scope {
+                parts.push(format_scope(&scope));
+            }
+            if let Some(ssh) = allow_ssh {
+                parts.push(if ssh { "ssh granted".into() } else { "ssh off".into() });
+            }
+            println!("set access for {node_id} to: {}", parts.join(", "));
             Ok(())
         }
         Response::Error(message) => Err(anyhow::anyhow!("{message}")),

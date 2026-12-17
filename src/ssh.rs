@@ -9,10 +9,10 @@
 //!
 //! This is deliberately a thin transport. The authorization boundary is the
 //! same as for the HTTP API: the iroh handshake authenticates the peer's node
-//! id, and only ids in the trusted set get a stream. The ALPN keeps this
+//! id, only ids in the trusted set get a stream, and the device must carry an
+//! SSH grant (app port scopes stay independent). The ALPN keeps this
 //! capability enumerable and separate from pairing and the web-app API (see
-//! `docs/threat-model.md`). Being paired is all-or-nothing for SSH: the
-//! per-device app port scopes govern web apps only.
+//! `docs/threat-model.md`).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +33,8 @@ pub const SSH_ALPN: &[u8] = b"raemote/ssh/0";
 
 /// Same code as the HTTP API: refuse an unpaired peer before accepting a stream.
 const ERR_UNAUTHORIZED: u32 = 401;
+/// The device is paired but has no SSH grant.
+const ERR_FORBIDDEN: u32 = 403;
 /// The owner turned SSH off in config.
 const ERR_DISABLED: u32 = 503;
 /// The configured local SSH port refused the connection.
@@ -92,6 +94,11 @@ impl ProtocolHandler for SshHandler {
             connection.close(VarInt::from_u32(ERR_UNAUTHORIZED), b"unauthorized");
             return Ok(());
         }
+        if !self.auth.ssh_allowed(node) {
+            tracing::warn!(node = %node.fmt_short(), "closing ssh connection without an SSH grant");
+            connection.close(VarInt::from_u32(ERR_FORBIDDEN), b"ssh not granted");
+            return Ok(());
+        }
 
         let target = {
             let config = self.config.read().expect("config poisoned");
@@ -118,6 +125,11 @@ impl ProtocolHandler for SshHandler {
         if !self.auth.is_authorized(node) {
             tracing::warn!(node = %node.fmt_short(), "closing ssh stream for revoked device");
             connection.close(VarInt::from_u32(ERR_UNAUTHORIZED), b"revoked");
+            return Ok(());
+        }
+        if !self.auth.ssh_allowed(node) {
+            tracing::warn!(node = %node.fmt_short(), "closing ssh stream for device without an SSH grant");
+            connection.close(VarInt::from_u32(ERR_FORBIDDEN), b"ssh not granted");
             return Ok(());
         }
 

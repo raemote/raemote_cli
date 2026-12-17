@@ -48,6 +48,36 @@ daemon fails to start; identity and paired devices are preserved.
 While an update is waiting, `raemote status` shows both versions and
 `raemote service restart` applies it immediately.
 
+Other installation paths:
+
+- **Docker (Linux)** — the release workflow builds a multi-arch image
+  (`linux/amd64`, `linux/arm64`) at `ghcr.io/raemote/raemote`; until the next
+  tagged release publishes it, build locally with `docker compose up --build`.
+  State lives in the `/data` volume. Use `network_mode: host` so the daemon can
+  see apps on the host's loopback:
+
+  ```sh
+  docker compose up -d
+  docker compose exec raemote raemote pair
+  ```
+
+  Compose file and build: [`docker-compose.yml`](docker-compose.yml),
+  [`Dockerfile`](Dockerfile). Docker Desktop on macOS/Windows does not share the
+  host loopback, so use the native installer there.
+- **Homebrew** — `brew install raemote/tap/raemote` once the tap is published;
+  the release workflow updates `raemote/homebrew-tap` when
+  `HOMEBREW_TAP_TOKEN` is configured (`scripts/homebrew-formula.sh` generates
+  the formula).
+- **Debian/Ubuntu** — future tagged releases attach
+  `raemote_<version>_amd64.deb` and `raemote_<version>_arm64.deb` (the workflow
+  runs `scripts/package-deb.sh`; on a Debian/Ubuntu machine you can also run
+  that script against a release build now). They install `raemote` and
+  `raemoted` into `/usr/bin`; start the daemon with `raemote service install`
+  or your own unit.
+- **macOS signing** — releases are signed with a Developer ID certificate and
+  notarized when the Apple secrets listed in [`RELEASING.md`](RELEASING.md)
+  are configured; otherwise binaries are unsigned.
+
 ## Update
 
 ```sh
@@ -71,6 +101,8 @@ The CLI prints a one-line update hint to stderr at most once a day; set
 raemote pair                     # pairing link granting every app (QR code too)
 raemote pair --ports 3000,8080   # restricted link: only these apps
 raemote pair --all               # grant every app, overriding a configured default
+raemote pair --ssh               # also grant SSH shell access (full links do by default)
+raemote pair --no-ssh            # withhold SSH shell access even for a full link
 raemote pair --ttl 3153600000    # long-lived link (seconds)
 ```
 
@@ -186,8 +218,13 @@ scp -o ProxyCommand="raemote ssh --proxy <server-node-id>" \
 `ssh` client. `sftp` and `rsync -e "ssh -o ProxyCommand=..."` work the same way.
 The server needs no change: `raemoted` already carries raw SSH bytes.
 
-SSH is opt-in and all-or-nothing: every paired device can reach `sshd`, and
-per-app port allowlists do **not** restrict it.
+SSH is opt-in per device: a restricted link withholds SSH by default, a
+full-access link inherits it (SSH is on at the server with `sshd.enabled`),
+and `--ssh` / `--no-ssh` override either default. Change an existing device with
+`raemote devices access <node-id> --ssh` or `--no-ssh`. Invitations are also
+opt-in: the invite sheet has an **Allow SSH terminal** switch (off by default),
+a narrowed invitation never carries SSH unless the inviter explicitly includes
+it, and no invitation can grant more SSH access than the inviter has.
 
 If iOS key login is rejected while `raemote ssh` works, check
 `AuthenticationMethods`: a comma means all methods are required
@@ -294,8 +331,10 @@ raemote stop | start | restart
   inviter's access. To make restriction the default for new links, set
   `bind.allow_ports = [3000, 8080]`; a per-link `--ports`/`--all` overrides it.
 - **SSH forwarding**: off by default; enable with `raemote config set sshd.enabled true`
-  and `raemote reload`. It reaches `127.0.0.1:<sshd.port>` and is not limited
-  by per-device app port scopes.
+  and `raemote reload`. It reaches `127.0.0.1:<sshd.port>`. Each device has its
+  own SSH grant (independent of app ports): `raemote pair --ports …` withholds
+  SSH unless you add `--ssh`; `raemote devices access <node-id> --ssh` /
+  `--no-ssh` changes it later.
 - **Long-lived pairing link**: pin a token in `~/.raemote/config.toml`
   (`[bind]` → `token = "…64 hex…"`, `token_ttl_secs = 3153600000`) or set
   `RAEMOTE_BIND_TOKEN`, then `raemote pair`. That link is a secret — anyone

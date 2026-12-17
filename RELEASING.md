@@ -13,8 +13,13 @@ raemote-darwin-arm64.tar.gz
 raemote-darwin-x86_64.tar.gz
 raemote-linux-x86_64.tar.gz
 raemote-linux-arm64.tar.gz
+raemote_<version>_amd64.deb
+raemote_<version>_arm64.deb
 checksums.txt
 ```
+
+The workflow also builds and pushes a multi-arch image to
+`ghcr.io/raemote/raemote:{latest,v<version>}`.
 
 Each tarball contains `raemote` and `raemoted` at the archive root. Asset names
 omit the version so `releases/latest/download/<asset>` works.
@@ -62,6 +67,27 @@ omit the version so `releases/latest/download/<asset>` works.
    `raemote ssh` session: the installer should report `"activation":"deferred"`,
    keep the session alive, and switch versions after logout (or immediately
    with `raemote service restart`).
+
+## Optional release integrations
+
+The release workflow stays green without these; each skips cleanly when its
+secrets are absent.
+
+- **Signed/notarized macOS binaries** — repository secrets
+  `APPLE_CERTIFICATE_P12` (base64-encoded Developer ID Application `.p12`),
+  `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` (e.g.
+  `Developer ID Application: Name (TEAMID)`), `APPLE_ID`, `APPLE_TEAM_ID`, and
+  `APPLE_APP_PASSWORD` (app-specific password for notarytool). The workflow
+  signs both binaries with hardened runtime and notarizes them.
+- **Homebrew tap** — create `raemote/homebrew-tap` with a `Formula/` directory
+  and a `HOMEBREW_TAP_TOKEN` secret (fine-grained PAT with contents write on
+  that repo). On each tag the workflow regenerates `Formula/raemote.rb` from
+  `checksums.txt` and pushes it. Without the token the tap step is skipped.
+- **Docker image** — uses the workflow's `GITHUB_TOKEN`; no extra secret.
+  The package must allow writes from this repository (GHCR permissions are set
+  in the workflow).
+- **Linux packages** — `.deb` files are built on the Linux matrix runners and
+  attached to the release automatically.
 
 ## Manual fallback
 

@@ -110,6 +110,6 @@ server limits.
 
 - It does not publish apps to the public Internet.
 - It does not replace an app's own login.
-- Per-device app scopes do not restrict SSH.
+- SSH is a separate per-device grant, independent of app port scopes.
 
 See [`threat-model.md`](threat-model.md) for the security model.

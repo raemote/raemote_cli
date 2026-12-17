@@ -741,6 +741,7 @@ fn info(state: &AppState, auth: &AuthState, node: EndpointId) -> Response<ResBod
         let cfg = state.config.read().expect("config poisoned");
         (crate::config::server_name(&cfg), cfg.sshd.enabled)
     };
+    let device_ssh = auth.ssh_allowed(node);
     let push = state.push.as_ref().map(|push| {
         let status = push.status();
         let (plan, plan_status, limits) = match &status.entitlement {
@@ -768,6 +769,7 @@ fn info(state: &AppState, auth: &AuthState, node: EndpointId) -> Response<ResBod
             "name": name,
             "version": env!("CARGO_PKG_VERSION"),
             "access": scope_json(&auth.scope_for(node)),
+            "ssh_granted": device_ssh,
             "sshd": sshd_info.clone(),
             "ssh": sshd_info,
             "push": push,
@@ -785,6 +787,7 @@ fn devices(auth: &AuthState, node: EndpointId) -> Response<ResBody> {
                 "node_id": d.node_id.to_string(),
                 "name": d.name,
                 "self": d.node_id == node,
+                "ssh": auth.ssh_allowed(d.node_id),
             })
         })
         .collect();
@@ -930,21 +933,24 @@ async fn create_invite(
     }
 
     // Parse the optional body. An empty body (or no body) inherits the
-    // inviter's scope; `{"ports": [...]}` narrows it.
-    let requested = match collect_limited_body(req).await {
-        Ok(body) if body.is_empty() => None,
+    // inviter's scope; `{"ports": [...]}` narrows it and `ssh` controls the
+    // invitee's SSH grant (default: the inviter's grant for full-scope
+    // invitations, off for narrowed ones).
+    let (requested, requested_ssh) = match collect_limited_body(req).await {
+        Ok(body) if body.is_empty() => (None, None),
         Ok(body) => {
             #[derive(serde::Deserialize)]
             struct InviteBody {
                 ports: Option<Vec<u16>>,
+                ssh: Option<bool>,
             }
             match serde_json::from_slice::<InviteBody>(&body) {
-                Ok(parsed) => parsed.ports,
+                Ok(parsed) => (parsed.ports, parsed.ssh),
                 Err(_) => {
                     return error_response(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
-                        "expected a JSON body like {\"ports\": [3000, 8080]}",
+                        "expected a JSON body like {\"ports\": [3000, 8080], \"ssh\": false}",
                         None,
                     );
                 }
@@ -954,6 +960,8 @@ async fn create_invite(
     };
 
     let inviter_scope = auth.scope_for(node);
+    let inviter_ssh = auth.ssh_allowed(node);
+    let restricted = requested.is_some();
     let scope = match resolve_invite_scope(&inviter_scope, requested) {
         Ok(scope) => scope,
         Err(message) => {
@@ -965,12 +973,24 @@ async fn create_invite(
             );
         }
     };
+    let ssh = match resolve_invite_ssh(inviter_ssh, requested_ssh, restricted) {
+        Ok(ssh) => ssh,
+        Err(message) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "beyond_grant",
+                message,
+                Some("the inviter's own access is the ceiling"),
+            );
+        }
+    };
 
-    match auth.mint_invitation(
+    match auth.mint_invitation_with_ssh(
         Duration::from_secs(ttl_secs),
         node,
         max_pending,
         scope.clone(),
+        ssh,
     ) {
         Ok(info) => {
             tracing::info!(node = %node.fmt_short(), "invitation requested");
@@ -980,6 +1000,7 @@ async fn create_invite(
                     "uri": info.uri(state.node_id),
                     "expires_at_unix": info.expires_at_unix,
                     "access": scope_json(&scope),
+                    "ssh": ssh,
                 }),
             )
         }
@@ -989,6 +1010,24 @@ async fn create_invite(
             &err.to_string(),
             Some("wait for an outstanding invitation to expire or be used"),
         ),
+    }
+}
+
+/// Compute the SSH grant for a new invitation: never wider than the inviter's
+/// own grant. Full-scope invitations inherit the inviter's grant when `ssh`
+/// is omitted; narrowed ones default to no SSH.
+fn resolve_invite_ssh(
+    inviter_ssh: bool,
+    requested: Option<bool>,
+    restricted: bool,
+) -> std::result::Result<bool, &'static str> {
+    match (requested, restricted) {
+        (Some(true), _) if !inviter_ssh => {
+            Err("the inviter does not have an SSH grant to pass on")
+        }
+        (Some(value), _) => Ok(value),
+        (None, false) => Ok(inviter_ssh),
+        (None, true) => Ok(false),
     }
 }
 
@@ -2141,5 +2180,19 @@ mod tests {
 
         // A restricted inviter cannot mint a full-scope invite.
         assert!(resolve_invite_scope(&restricted, Some(vec![3000, 8080, 9999])).is_err());
+    }
+
+    #[test]
+    fn resolve_invite_ssh_never_exceeds_the_inviter() {
+        // Full-scope invitation without an explicit ssh field inherits the
+        // inviter's grant; narrowed invitations default to no SSH.
+        assert!(resolve_invite_ssh(true, None, false).unwrap());
+        assert!(!resolve_invite_ssh(false, None, false).unwrap());
+        assert!(!resolve_invite_ssh(true, None, true).unwrap());
+        // Explicit values are honored only up to the inviter's grant.
+        assert!(resolve_invite_ssh(true, Some(true), true).unwrap());
+        assert!(!resolve_invite_ssh(true, Some(false), false).unwrap());
+        assert!(resolve_invite_ssh(false, Some(true), false).is_err());
+        assert!(resolve_invite_ssh(false, Some(true), true).is_err());
     }
 }

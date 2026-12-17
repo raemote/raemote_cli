@@ -151,6 +151,7 @@ impl IpcHandler for DaemonState {
                         uri,
                         expires_at_unix: info.expires_at_unix,
                         scope: info.scope,
+                        ssh: info.ssh,
                     })
                 }
                 None => Response::Error("no active token".into()),
@@ -159,6 +160,7 @@ impl IpcHandler for DaemonState {
                 ttl_secs,
                 allow_ports,
                 full_access,
+                allow_ssh,
             } => {
                 let (default_ttl, fixed, config_scope, scope) = {
                     let cfg = self.config.read().expect("config poisoned");
@@ -169,6 +171,7 @@ impl IpcHandler for DaemonState {
                         cfg.bind.link_scope(allow_ports, full_access),
                     )
                 };
+                let ssh = allow_ssh.unwrap_or(matches!(scope, crate::auth::Scope::All));
                 let ttl = Duration::from_secs(ttl_secs.unwrap_or(default_ttl));
                 // A pinned link has the same value after a restart, so the
                 // config scope (applied at startup) is what will actually
@@ -181,21 +184,37 @@ impl IpcHandler for DaemonState {
                          bind.allow_ports and will be reset to it on restart"
                     );
                 }
-                let info = self.auth.mint_token_with(ttl, fixed.as_deref(), scope);
+                let info = self.auth.mint_token_with_ssh(ttl, fixed.as_deref(), scope, ssh);
                 let uri = info.uri(self.endpoints.id());
                 Response::Token(TokenResponse {
                     uri,
                     expires_at_unix: info.expires_at_unix,
                     scope: info.scope,
+                    ssh: info.ssh,
                 })
             }
             Request::SetDeviceAccess {
                 node_id,
                 allow_ports,
+                full_access,
+                allow_ssh,
             } => match node_id.parse::<iroh::EndpointId>() {
                 Ok(id) => {
-                    let scope = scope_from_ports(allow_ports);
-                    match self.auth.set_scope(id, scope) {
+                    let mut result = Ok(());
+                    if allow_ports.is_some() || full_access {
+                        let scope = if full_access {
+                            crate::auth::Scope::All
+                        } else {
+                            scope_from_ports(allow_ports)
+                        };
+                        result = self.auth.set_scope(id, scope);
+                    }
+                    if result.is_ok()
+                        && let Some(ssh) = allow_ssh
+                    {
+                        result = self.auth.set_ssh_grant(id, ssh);
+                    }
+                    match result {
                         Ok(()) => Response::Ok,
                         Err(e) => Response::Error(e.to_string()),
                     }
@@ -292,6 +311,7 @@ impl IpcHandler for DaemonState {
                         node_id: d.node_id.to_string(),
                         name: d.name,
                         access: self.auth.scope_for(d.node_id),
+                        ssh: self.auth.ssh_allowed(d.node_id),
                         push_registered: self.push.is_registered(d.node_id),
                     })
                     .collect();

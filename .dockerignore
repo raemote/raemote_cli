@@ -1,0 +1,11 @@
+target
+dist
+.git
+.github
+docs
+examples
+scripts
+skills
+*.md
+Raemote_ICON.png
+testflight_badge.svg

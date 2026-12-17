@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   build:
@@ -24,9 +25,11 @@ jobs:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             asset: raemote-linux-x86_64
+            deb_arch: amd64
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: raemote-linux-arm64
+            deb_arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
@@ -38,6 +41,43 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Sign and notarize (macOS, optional)
+        if: startsWith(matrix.asset, 'raemote-darwin')
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE_P12" ]; then
+            echo "No Apple signing secrets configured; packaging unsigned binaries."
+            exit 0
+          fi
+          set -eu
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 -D > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_password" "$keychain"
+          security default-keychain -s "$keychain"
+          for bin in raemote raemoted; do
+            codesign --force --options runtime --timestamp \
+              --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" \
+              "target/${{ matrix.target }}/release/$bin"
+          done
+          ditto -c -k --keepParent target/${{ matrix.target }}/release \
+            "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+
       - name: Package
         run: |
           mkdir -p dist
@@ -45,10 +85,52 @@ jobs:
           cp target/${{ matrix.target }}/release/raemoted dist/
           tar -C dist -czf ${{ matrix.asset }}.tar.gz raemote raemoted
 
+      - name: Package .deb
+        if: matrix.deb_arch != ''
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p dist
+          sh scripts/package-deb.sh "$version" ${{ matrix.deb_arch }} \
+            target/${{ matrix.target }}/release dist
+
       - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}.tar.gz
+
+      - uses: actions/upload-artifact@v6
+        if: matrix.deb_arch != ''
+        with:
+          name: raemote-${{ matrix.deb_arch }}.deb
+          path: dist/*.deb
+
+  docker:
+    name: Docker image (amd64, arm64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          tags: |
+            ghcr.io/raemote/raemote:latest
+            ghcr.io/raemote/raemote:${{ github.ref_name }}
 
   release:
     needs: build
@@ -66,7 +148,44 @@ jobs:
         with:
           files: |
             *.tar.gz
+            *.deb
             checksums.txt
           # Notes from the commits since the last release; the Gitee mirror
           # carries the same body across.
           generate_release_notes: true
+
+  homebrew:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          merge-multiple: true
+
+      - name: Update homebrew-tap formula
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping tap update."
+            exit 0
+          fi
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          sh scripts/homebrew-formula.sh "$version" . > raemote.rb
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/raemote/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp raemote.rb tap/Formula/raemote.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/raemote.rb
+          if git diff --cached --quiet; then
+            echo "Formula already current."
+          else
+            git commit -m "raemote $version"
+            git push
+          fi

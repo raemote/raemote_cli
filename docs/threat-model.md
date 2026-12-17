@@ -35,11 +35,14 @@ Clients and the daemon use three separate iroh ALPNs:
 | --- | --- | --- | --- |
 | `raemote/bind/0` | any identity | one plain-text token line, reply `OK` or `DENY`, then close | bind concurrency cap (default 50), 10 s timeout |
 | `raemote/0` | paired identities only | multiplexed HTTP/1 API and app proxy | per-device concurrency cap and rate limit |
-| `raemote/ssh/0` | paired identities, only when `[sshd] enabled = true` | one raw byte stream to `127.0.0.1:<sshd.port>` | one session per connection |
+| `raemote/ssh/0` | paired identities with an SSH grant, only when `[sshd] enabled = true` | one raw byte stream to `127.0.0.1:<sshd.port>` | one session per connection |
 
 Authorization happens before the HTTP parser or proxy runs. An unpaired peer
 dials `raemote/0` and is closed with iroh error code `401` before any stream is
-accepted; with SSH disabled, `raemote/ssh/0` closes with `503`.
+accepted. `raemote/ssh/0` additionally requires the device's own SSH grant
+(withheld by default for restricted links and narrowed invitations; stored in
+`~/.raemote/device_ssh` and fail-closed when corrupt) and closes with `403`
+without it; with SSH disabled, it closes with `503`.
 
 SSH is not implemented by Raemote: it carries bytes to the machine's own
 `sshd`, which handles authentication and the shell.
@@ -73,8 +76,10 @@ admin API; a server cannot declare itself Pro.
    get `403` on direct requests.
 8. **Device-to-device invitations.** A paired device can mint a one-time
    invitation. An invitation cannot exceed the inviter's scope.
-9. **Optional SSH access.** Off by default; when enabled, any paired device can
-   reach the host's `sshd`.
+9. **Optional SSH access.** Off by default; when enabled, only paired devices
+   with an explicit SSH grant can reach the host's `sshd`. Restricted links and
+   narrowed invitations withhold SSH by default, and an invitation can never
+   carry a wider SSH grant than its inviter.
 10. **Push confidentiality.** Notification content never leaves the device pair
     in plaintext.
 11. **Secure loopback origins.** Both clients bridge each app to a publicly
@@ -88,7 +93,8 @@ admin API; a server cannot declare itself Pro.
 - **An app's own authentication.** Raemote secures transport and device access;
   app logins still apply.
 - **A compromised paired device.** Anyone with an unlocked paired device has
-  that device's access. App port scopes do not restrict SSH.
+  that device's access — app ports plus SSH only if that device was granted
+  SSH.
 - **A compromised or malicious server owner.** Raemote trusts the machine owner.
 - **Metadata.** Relays and network observers can see that a connection happened
   and its endpoints; the push relay sees routing metadata and ciphertext sizes.
@@ -106,7 +112,7 @@ admin API; a server cannot declare itself Pro.
 | Unauthorized serve or SSH connections | Device allowlist checked before a stream is accepted |
 | Unauthenticated peer reaching HTTP parser or proxy | Separate ALPN; bind handler only reads one bounded token line |
 | Paired device reaching an out-of-scope app | Port scope checked on every `/app/` request and filtered listings; corrupt scope denies all |
-| Restricted inviter widening access | Invite ports must be a subset of the inviter's live scope |
+| Restricted inviter widening access | Invite ports must be a subset of the inviter's live scope; an inviter without SSH cannot pass SSH on |
 | Revoked device with an open connection | Authorization re-checked per request |
 | Corrupt trust store | `~/.raemote` is `0700`; corrupt stores fail closed |
 | Resource exhaustion by a paired device | Per-device rate and concurrency limits |

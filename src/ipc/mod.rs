@@ -39,13 +39,24 @@ pub enum Request {
         /// Ignored when `allow_ports` is set.
         #[serde(default)]
         full_access: bool,
+        /// Grant or withhold SSH shell access. `None` uses the default
+        /// (allowed for full-app access, withheld for a restricted scope).
+        #[serde(default)]
+        allow_ssh: Option<bool>,
     },
     /// Change a paired device's access scope (owner-only).
     SetDeviceAccess {
         /// The device node id.
         node_id: String,
-        /// Restrict to these ports. `None` grants every app.
+        /// Restrict to these ports. `None` leaves the app scope unchanged
+        /// unless `full_access` is set.
         allow_ports: Option<Vec<u16>>,
+        /// Grant access to every app (when true).
+        #[serde(default)]
+        full_access: bool,
+        /// Grant or withhold SSH shell access; `None` leaves it unchanged.
+        #[serde(default)]
+        allow_ssh: Option<bool>,
     },
     /// Send a push notification to one paired device.
     Notify {
@@ -255,6 +266,9 @@ pub struct DeviceInfo {
     pub name: String,
     /// What this device may reach.
     pub access: crate::auth::Scope,
+    /// Whether this device has an SSH shell grant.
+    #[serde(default)]
+    pub ssh: bool,
     /// Whether this device has a local push registration.
     #[serde(default)]
     pub push_registered: bool,
@@ -270,6 +284,9 @@ pub struct TokenResponse {
     pub expires_at_unix: u64,
     /// What a device pairing with this token may reach.
     pub scope: crate::auth::Scope,
+    /// Whether a device pairing with this token gets SSH shell access.
+    #[serde(default)]
+    pub ssh: bool,
 }
 
 /// Result of [`Request::Reload`].

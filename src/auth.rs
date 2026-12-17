@@ -69,6 +69,8 @@ pub struct TokenInfo {
     /// What a device pairing with this token may reach. Never embedded in the
     /// URI — it lives server-side.
     pub scope: Scope,
+    /// Whether a device pairing with this token gets SSH shell access.
+    pub ssh: bool,
 }
 
 impl TokenInfo {
@@ -146,6 +148,15 @@ pub fn scope_json(scope: &Scope) -> serde_json::Value {
     }
 }
 
+/// A compact JSON form of a device's full access: app scope plus SSH grant.
+pub fn access_json(scope: &Scope, ssh: bool) -> serde_json::Value {
+    let mut value = scope_json(scope);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("ssh".to_string(), serde_json::json!(ssh));
+    }
+    value
+}
+
 /// A paired device and its (display-only) name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -214,6 +225,7 @@ pub struct AuthState {
     store_path: std::path::PathBuf,
     names_path: std::path::PathBuf,
     scopes_path: std::path::PathBuf,
+    ssh_path: std::path::PathBuf,
     max_attempts: AtomicU32,
 }
 
@@ -229,11 +241,18 @@ struct Device {
     /// Display-only name; `None` means "use `default_device_name`".
     name: Option<String>,
     scope: Scope,
+    /// SSH shell grant. Explicit per device: full-access devices default to
+    /// allowed (matching the pre-grant behaviour), restricted ones to denied.
+    ssh: bool,
 }
 
 impl Device {
-    fn new(scope: Scope) -> Self {
-        Self { name: None, scope }
+    fn new(scope: Scope, ssh: bool) -> Self {
+        Self {
+            name: None,
+            scope,
+            ssh,
+        }
     }
 }
 
@@ -263,6 +282,7 @@ struct DeviceStore {
     authorized: Vec<String>,
     names: HashMap<String, String>,
     scopes: HashMap<String, Scope>,
+    ssh_grants: HashMap<String, bool>,
 }
 
 impl Inner {
@@ -283,6 +303,11 @@ impl Inner {
                 .devices
                 .iter()
                 .map(|(id, device)| (id.to_string(), device.scope.clone()))
+                .collect(),
+            ssh_grants: self
+                .devices
+                .iter()
+                .map(|(id, device)| (id.to_string(), device.ssh))
                 .collect(),
         }
     }
@@ -308,6 +333,8 @@ struct PendingToken {
     generation: u64,
     /// What a device pairing with this token may reach.
     scope: Scope,
+    /// Whether a device pairing with this token gets SSH shell access.
+    ssh: bool,
 }
 
 /// A one-time invitation: whoever redeems it first becomes an authorized
@@ -321,6 +348,9 @@ struct Invitation {
     /// fixed at mint time. The redeemer never supplies a scope, so there is
     /// nothing to forge at redemption.
     scope: Scope,
+    /// Whether the redeeming device gets SSH shell access. Clamped to the
+    /// inviter's own grant when the invitation is minted.
+    ssh: bool,
 }
 
 impl AuthState {
@@ -344,12 +374,13 @@ impl AuthState {
         scopes_path: std::path::PathBuf,
         max_attempts: u32,
     ) -> Result<Self> {
+        let ssh_path = scopes_path.with_file_name("device_ssh");
         // The authorized set is the trust anchor: names and scopes for a node
         // that is not in it are ignored (and dropped on the next write) so a
         // removed device can never retain a stale grant.
         let mut devices: BTreeMap<EndpointId, Device> = load_authorized(&store_path)
             .into_iter()
-            .map(|id| (id, Device::new(Scope::All)))
+            .map(|id| (id, Device::new(Scope::All, true)))
             .collect();
         for (id, name) in load_names(&names_path) {
             if let Some(device) = devices.get_mut(&id) {
@@ -358,7 +389,15 @@ impl AuthState {
         }
         for (id, scope) in load_scopes(&scopes_path) {
             if let Some(device) = devices.get_mut(&id) {
+                // Legacy default: full-app devices inherit the server's sshd
+                // toggle; port-restricted devices do not get SSH.
+                device.ssh = matches!(scope, Scope::All);
                 device.scope = scope;
+            }
+        }
+        for (id, ssh) in load_ssh_grants(&ssh_path) {
+            if let Some(device) = devices.get_mut(&id) {
+                device.ssh = ssh;
             }
         }
         tracing::info!(
@@ -378,6 +417,7 @@ impl AuthState {
             store_path,
             names_path,
             scopes_path,
+            ssh_path,
             max_attempts: AtomicU32::new(max_attempts),
         })
     }
@@ -398,6 +438,7 @@ impl AuthState {
                     expires_at_unix: p.expires_at_unix,
                     ttl,
                     scope: p.scope.clone(),
+                    ssh: p.ssh,
                 })
             } else {
                 None
@@ -436,6 +477,9 @@ impl AuthState {
         }
         if let Err(err) = save_scopes(&self.scopes_path, &store.scopes) {
             tracing::warn!("failed to persist device scopes after {action}: {err:#}");
+        }
+        if let Err(err) = save_ssh_grants(&self.ssh_path, &store.ssh_grants) {
+            tracing::warn!("failed to persist device SSH grants after {action}: {err:#}");
         }
     }
 
@@ -524,6 +568,18 @@ impl AuthState {
     /// to [`Self::MAX_TTL`]. `scope` is what devices pairing with this token may
     /// reach; it lives server-side and is never embedded in the link.
     pub fn mint_token_with(&self, ttl: Duration, fixed: Option<&str>, scope: Scope) -> TokenInfo {
+        let ssh = matches!(scope, Scope::All);
+        self.mint_token_with_ssh(ttl, fixed, scope, ssh)
+    }
+
+    /// Mint a token with an explicit SSH grant (clamped by the caller).
+    pub fn mint_token_with_ssh(
+        &self,
+        ttl: Duration,
+        fixed: Option<&str>,
+        scope: Scope,
+        ssh: bool,
+    ) -> TokenInfo {
         let ttl = ttl.min(Self::MAX_TTL);
         let token_hex = match fixed {
             Some(value) => value.to_string(),
@@ -537,6 +593,7 @@ impl AuthState {
             expires_at_unix: unix_now().saturating_add(ttl.as_secs()),
             ttl,
             scope: scope.clone(),
+            ssh,
         };
         let mut inner = self.inner.lock().expect("auth state poisoned");
         inner.next_generation += 1;
@@ -546,6 +603,7 @@ impl AuthState {
             expires_at_unix: info.expires_at_unix,
             generation: inner.next_generation,
             scope,
+            ssh,
         });
         inner.failed_attempts = 0;
         info
@@ -566,6 +624,20 @@ impl AuthState {
         max_pending: usize,
         scope: Scope,
     ) -> Result<TokenInfo> {
+        let ssh = matches!(scope, Scope::All);
+        self.mint_invitation_with_ssh(ttl, created_by, max_pending, scope, ssh)
+    }
+
+    /// Mint a one-time invitation with an explicit SSH grant (already clamped
+    /// to the inviter's own grant by the caller).
+    pub fn mint_invitation_with_ssh(
+        &self,
+        ttl: Duration,
+        created_by: EndpointId,
+        max_pending: usize,
+        scope: Scope,
+        ssh: bool,
+    ) -> Result<TokenInfo> {
         let ttl = ttl.min(Self::MAX_TTL);
         let mut inner = self.inner.lock().expect("auth state poisoned");
         let now = Instant::now();
@@ -583,6 +655,7 @@ impl AuthState {
             expires_at_unix: unix_now().saturating_add(ttl.as_secs()),
             ttl,
             scope: scope.clone(),
+            ssh,
         };
         inner.invitations.insert(
             token_hex,
@@ -590,6 +663,7 @@ impl AuthState {
                 expires_at: now + ttl,
                 created_by,
                 scope,
+                ssh,
             },
         );
         tracing::info!(inviter = %created_by.fmt_short(), "minted a one-time invitation");
@@ -633,7 +707,8 @@ impl AuthState {
                 return BindOutcome::NoActiveToken;
             }
             let scope = pending.scope.clone();
-            let store = Self::authorize(&mut inner, node, scope);
+            let ssh = pending.ssh;
+            let store = Self::authorize(&mut inner, node, scope, ssh);
             drop(inner);
             self.persist_devices(&store, "authorization");
             return BindOutcome::Bound;
@@ -648,12 +723,13 @@ impl AuthState {
                     token_hex.clone(),
                     invitation.created_by,
                     invitation.scope.clone(),
+                    invitation.ssh,
                 ));
             }
         }
-        if let Some((token_hex, created_by, scope)) = matched {
+        if let Some((token_hex, created_by, scope, ssh)) = matched {
             inner.invitations.remove(&token_hex);
-            let store = Self::authorize(&mut inner, node, scope);
+            let store = Self::authorize(&mut inner, node, scope, ssh);
             tracing::info!(
                 node = %node.fmt_short(),
                 inviter = %created_by.fmt_short(),
@@ -683,10 +759,10 @@ impl AuthState {
         }
     }
 
-    /// Authorize `node` with `scope` (the caller holds the lock), reset the
-    /// failure counter, and return the store snapshot to persist.
-    fn authorize(inner: &mut Inner, node: EndpointId, scope: Scope) -> DeviceStore {
-        inner.devices.insert(node, Device::new(scope));
+    /// Authorize `node` with `scope` and `ssh` (the caller holds the lock),
+    /// reset the failure counter, and return the store snapshot to persist.
+    fn authorize(inner: &mut Inner, node: EndpointId, scope: Scope, ssh: bool) -> DeviceStore {
+        inner.devices.insert(node, Device::new(scope, ssh));
         // The node is authorized again; the revocation marker is moot (and
         // would otherwise grow without bound).
         inner.revoked.remove(&node);
@@ -718,6 +794,31 @@ impl AuthState {
     /// Whether `node` may reach an app on `port` right now.
     pub fn can_access_port(&self, node: EndpointId, port: u16) -> bool {
         self.scope_for(node).allows_port(port)
+    }
+
+    /// Whether `node` has an SSH shell grant. A device without a grant (or
+    /// an unauthorized node) is denied; `sshd.enabled` is checked separately.
+    pub fn ssh_allowed(&self, node: EndpointId) -> bool {
+        self.inner
+            .lock()
+            .expect("auth state poisoned")
+            .devices
+            .get(&node)
+            .map(|device| device.ssh)
+            .unwrap_or(false)
+    }
+
+    /// Set or clear a device's SSH shell grant (owner-only, via IPC).
+    pub fn set_ssh_grant(&self, node: EndpointId, allowed: bool) -> Result<()> {
+        let store = {
+            let mut inner = self.inner.lock().expect("auth state poisoned");
+            let Some(device) = inner.devices.get_mut(&node) else {
+                anyhow::bail!("device {} is not authorized", node.fmt_short());
+            };
+            device.ssh = allowed;
+            inner.snapshot()
+        };
+        save_ssh_grants(&self.ssh_path, &store.ssh_grants)
     }
 
     /// Change a device's scope (owner-only, via IPC).
@@ -849,6 +950,68 @@ fn save_scopes(path: &Path, scopes: &HashMap<String, Scope>) -> Result<()> {
     Ok(())
 }
 
+/// Load per-device SSH grants from `device_ssh`.
+///
+/// Format: one line per device, `<node-hex> on|off`. A missing file yields an
+/// empty map (devices derive their default from the app scope). A malformed
+/// value for a live node is **fail-closed**: the grant is denied with a loud
+/// warning rather than defaulting to allowed.
+fn load_ssh_grants(path: &Path) -> HashMap<EndpointId, bool> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((id_part, grant_part)) = line.split_once(char::is_whitespace) else {
+            tracing::warn!(
+                "ignoring malformed SSH grant line in {}: {line}",
+                path.display()
+            );
+            continue;
+        };
+        let Ok(id) = EndpointId::from_str(id_part) else {
+            tracing::warn!(
+                "ignoring invalid node id in {}: {id_part}",
+                path.display()
+            );
+            continue;
+        };
+        let allowed = match grant_part.trim() {
+            "on" => true,
+            "off" => false,
+            _ => {
+                tracing::warn!(
+                    node = id_part,
+                    file = %path.display(),
+                    "malformed SSH grant; denying SSH for this device"
+                );
+                false
+            }
+        };
+        map.insert(id, allowed);
+    }
+    map
+}
+
+/// Persist the SSH-grant map atomically with `0600` permissions.
+fn save_ssh_grants(path: &Path, grants: &HashMap<String, bool>) -> Result<()> {
+    let mut entries: Vec<(&String, &bool)> = grants.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut content = String::new();
+    for (id, allowed) in entries {
+        content.push_str(&format!("{id} {}\n", if *allowed { "on" } else { "off" }));
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, content)?;
+    identity::restrict(&tmp, 0o600);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// Load the device-name map.
 ///
 /// Best-effort: a missing or corrupt file yields an empty map. Names are
@@ -914,6 +1077,13 @@ mod tests {
     use super::*;
 
     fn test_state(name: &str) -> AuthState {
+        let dir = std::env::temp_dir().join(format!("raemote-test-{name}"));
+        if dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            let _ = std::fs::remove_file(&dir);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
         AuthState {
             inner: Mutex::new(Inner {
                 pending: None,
@@ -923,9 +1093,10 @@ mod tests {
                 revoked: HashMap::new(),
                 next_generation: 0,
             }),
-            store_path: std::env::temp_dir().join(format!("raemote-test-{name}")),
-            names_path: std::env::temp_dir().join(format!("raemote-test-{name}.names")),
-            scopes_path: std::env::temp_dir().join(format!("raemote-test-{name}.scopes")),
+            store_path: dir.join("authorized_nodes"),
+            names_path: dir.join("device_names"),
+            scopes_path: dir.join("device_scopes"),
+            ssh_path: dir.join("device_ssh"),
             max_attempts: AtomicU32::new(3),
         }
     }
@@ -1494,6 +1665,121 @@ mod tests {
         assert!(!state.can_access_port(node(2), 3000));
         // The inviter is unaffected.
         assert_eq!(state.scope_for(node(1)), Scope::All);
+    }
+
+    #[test]
+    fn token_ssh_grant_is_set_at_bind() {
+        let state = test_state("token-ssh");
+        let full = state.mint_token(Duration::from_secs(60));
+        assert_eq!(
+            state.authenticate(node(1), &full.token_hex),
+            BindOutcome::Bound
+        );
+        assert!(state.ssh_allowed(node(1)));
+
+        let restricted = state.mint_token_with(Duration::from_secs(60), None, ports_scope(&[3000]));
+        assert_eq!(
+            state.authenticate(node(2), &restricted.token_hex),
+            BindOutcome::Bound
+        );
+        assert!(!state.ssh_allowed(node(2)));
+
+        let explicit = state.mint_token_with_ssh(
+            Duration::from_secs(60),
+            None,
+            ports_scope(&[3000]),
+            true,
+        );
+        assert_eq!(
+            state.authenticate(node(3), &explicit.token_hex),
+            BindOutcome::Bound
+        );
+        assert!(state.ssh_allowed(node(3)));
+    }
+
+    #[test]
+    fn ssh_grant_changes_and_persists_across_reload() {
+        let state = test_state("set-ssh");
+        let info = state.mint_token(Duration::from_secs(60));
+        assert_eq!(
+            state.authenticate(node(1), &info.token_hex),
+            BindOutcome::Bound
+        );
+        state.set_ssh_grant(node(1), false).unwrap();
+        assert!(!state.ssh_allowed(node(1)));
+        assert!(state.set_ssh_grant(node(7), true).is_err());
+
+        let reloaded = AuthState::load_at(
+            state.store_path.clone(),
+            state.names_path.clone(),
+            state.scopes_path.clone(),
+            3,
+        )
+        .unwrap();
+        assert!(!reloaded.ssh_allowed(node(1)));
+
+        // Re-enable and confirm it survives another reload.
+        reloaded.set_ssh_grant(node(1), true).unwrap();
+        let reloaded = AuthState::load_at(
+            state.store_path.clone(),
+            state.names_path.clone(),
+            state.scopes_path.clone(),
+            3,
+        )
+        .unwrap();
+        assert!(reloaded.ssh_allowed(node(1)));
+    }
+
+    #[test]
+    fn legacy_devices_without_ssh_file_default_by_scope() {
+        let state = test_state("legacy-ssh");
+        std::fs::write(&state.store_path, format!("{}\n{}\n", node(1), node(2))).unwrap();
+        std::fs::write(&state.scopes_path, format!("{} 3000\n", node(2))).unwrap();
+        let loaded = AuthState::load_at(
+            state.store_path.clone(),
+            state.names_path.clone(),
+            state.scopes_path.clone(),
+            3,
+        )
+        .unwrap();
+        // Full-app device keeps the old all-or-nothing SSH behavior; a
+        // port-restricted device no longer gets SSH implicitly.
+        assert!(loaded.ssh_allowed(node(1)));
+        assert!(!loaded.ssh_allowed(node(2)));
+    }
+
+    #[test]
+    fn malformed_ssh_grant_fails_closed() {
+        let state = test_state("corrupt-ssh");
+        std::fs::write(&state.store_path, format!("{}\n", node(1))).unwrap();
+        std::fs::write(&state.ssh_path, format!("{} maybe\n", node(1))).unwrap();
+        let loaded = AuthState::load_at(
+            state.store_path.clone(),
+            state.names_path.clone(),
+            state.scopes_path.clone(),
+            3,
+        )
+        .unwrap();
+        assert!(!loaded.ssh_allowed(node(1)));
+    }
+
+    #[test]
+    fn invitation_ssh_grant_is_granted_at_redemption() {
+        let state = test_state("invite-ssh");
+        let full = state.mint_token(Duration::from_secs(60));
+        assert_eq!(
+            state.authenticate(node(1), &full.token_hex),
+            BindOutcome::Bound
+        );
+        let invite = state
+            .mint_invitation_with_ssh(Duration::from_secs(60), node(1), 3, Scope::All, false)
+            .unwrap();
+        assert_eq!(
+            state.authenticate(node(2), &invite.token_hex),
+            BindOutcome::BoundViaInvitation
+        );
+        assert!(!state.ssh_allowed(node(2)));
+        assert!(state.ssh_allowed(node(1)));
     }
 
     #[test]
