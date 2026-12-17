@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, ExposedApp};
 use crate::config::Config;
 
 use listener::{ListenerFilter, SkipReason, Skipped};
@@ -44,6 +44,8 @@ pub struct DiscoveryEngine {
     /// Why the most recent scan skipped each listening socket, for
     /// `raemote discover --verbose`.
     last_scan: Arc<RwLock<Vec<Skipped>>>,
+    /// Runtime-only apps added with `raemote expose`.
+    exposed: Arc<RwLock<Vec<ExposedApp>>>,
     cache: HashMap<Origin, CachedApp>,
 }
 
@@ -56,6 +58,7 @@ impl DiscoveryEngine {
         shutdown: Arc<Notify>,
         catalog_generation: Arc<AtomicU64>,
         last_scan: Arc<RwLock<Vec<Skipped>>>,
+        exposed: Arc<RwLock<Vec<ExposedApp>>>,
     ) -> Self {
         Self {
             config,
@@ -64,6 +67,7 @@ impl DiscoveryEngine {
             shutdown,
             catalog_generation,
             last_scan,
+            exposed,
             cache: HashMap::new(),
         }
     }
@@ -79,10 +83,24 @@ impl DiscoveryEngine {
                 let cfg = self.config.read().expect("config poisoned");
                 cfg.discovery.interval_secs.max(1)
             };
+            let expiry = self
+                .exposed
+                .read()
+                .expect("exposed poisoned")
+                .iter()
+                .filter_map(|app| app.expires_at_unix)
+                .min();
+            let expiry_wait = expiry.map(|at| Duration::from_secs(at.saturating_sub(unix_now())));
             tokio::select! {
                 _ = self.shutdown.notified() => break,
                 _ = self.trigger.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+                _ = async {
+                    match expiry_wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
             }
             self.scan_once().await;
         }
@@ -90,7 +108,23 @@ impl DiscoveryEngine {
 
     /// Run a single discovery cycle.
     pub async fn scan_once(&mut self) {
-        let (enabled, filter, include_unattributed, probe_timeout, max_concurrent, recheck) = {
+        // Drop runtime apps whose TTL elapsed, even when discovery is off.
+        let now_unix = unix_now();
+        self.exposed
+            .write()
+            .expect("exposed poisoned")
+            .retain(|app| app.expires_at_unix.is_none_or(|at| at > now_unix));
+
+        let (
+            enabled,
+            filter,
+            include_unattributed,
+            probe_timeout,
+            max_concurrent,
+            recheck,
+            http_probe,
+            https_probe,
+        ) = {
             let cfg = self.config.read().expect("config poisoned");
             let d = &cfg.discovery;
             (
@@ -106,6 +140,8 @@ impl DiscoveryEngine {
                 Duration::from_millis(d.probe_timeout_ms.max(1)),
                 d.max_concurrent_probes.max(1),
                 Duration::from_secs(d.recheck_secs.max(1)),
+                d.http_probe,
+                d.https_probe,
             )
         };
 
@@ -163,22 +199,24 @@ impl DiscoveryEngine {
                 };
                 set.spawn(async move {
                     let _permit = permit;
-                    let result = probe::probe_http(&candidate.origin, probe_timeout).await;
-                    (candidate, result)
+                    let outcome =
+                        probe_candidate(&candidate.origin, http_probe, https_probe, probe_timeout)
+                            .await;
+                    (candidate, outcome)
                 });
             }
 
             while let Some(joined) = set.join_next().await {
-                let Ok((candidate, result)) = joined else {
+                let Ok((candidate, outcome)) = joined else {
                     continue;
                 };
-                match result {
-                    Some(result) if is_credible(&result) => {
+                match outcome {
+                    ProbeOutcome::Credible(origin, result) => {
                         self.cache.insert(
                             candidate.origin.clone(),
                             CachedApp {
                                 app: DiscoveredApp {
-                                    origin: candidate.origin,
+                                    origin,
                                     title: result.title,
                                     icon: result.icon,
                                     process: candidate.process,
@@ -188,7 +226,7 @@ impl DiscoveryEngine {
                             },
                         );
                     }
-                    Some(_) => {
+                    ProbeOutcome::NotCredible => {
                         tracing::debug!(
                             origin = %candidate.origin.authority(),
                             "skipping low-confidence candidate (error status, no title)"
@@ -200,8 +238,8 @@ impl DiscoveryEngine {
                         });
                         self.cache.remove(&candidate.origin);
                     }
-                    None => {
-                        // Not HTTP / unreachable: ensure it is not exposed.
+                    ProbeOutcome::Unreachable => {
+                        // Not HTTP(S) / unreachable: ensure it is not exposed.
                         skipped.push(Skipped {
                             origin: candidate.origin.authority(),
                             process: candidate.process.clone(),
@@ -219,6 +257,7 @@ impl DiscoveryEngine {
 
     fn rebuild_catalog(&self) {
         let manual = self.config.read().expect("config poisoned").apps.clone();
+        let exposed = self.exposed.read().expect("exposed poisoned").clone();
         let discovered: Vec<DiscoveredApp> = self.cache.values().map(|c| c.app.clone()).collect();
         // Carry the previous name→origin pins so a published name is never
         // silently handed to a different origin (name-squatting guard).
@@ -228,9 +267,59 @@ impl DiscoveryEngine {
             .expect("catalog poisoned")
             .pinned()
             .clone();
-        let catalog = Catalog::rebuild_with_pins(&manual, &discovered, &previous);
+        let catalog = Catalog::rebuild_with_exposed(&manual, &exposed, &discovered, &previous);
         *self.catalog.write().expect("catalog poisoned") = catalog;
         self.catalog_generation.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+enum ProbeOutcome {
+    Credible(Origin, probe::ProbeResult),
+    NotCredible,
+    Unreachable,
+}
+
+/// Try HTTP first, then HTTPS when HTTP did not identify a real app. Local
+/// HTTPS listeners frequently use self-signed certificates, so discovered
+/// HTTPS origins skip verification; explicit `raemote expose` keeps it unless
+/// `--insecure` is passed.
+async fn probe_candidate(
+    origin: &Origin,
+    http_probe: bool,
+    https_probe: bool,
+    timeout: Duration,
+) -> ProbeOutcome {
+    let mut saw_response = false;
+    if http_probe {
+        match probe::probe_http(origin, timeout).await {
+            Some(result) if is_credible(&result) => {
+                return ProbeOutcome::Credible(origin.clone(), result);
+            }
+            Some(_) => saw_response = true,
+            None => {}
+        }
+    }
+    if https_probe {
+        let https = Origin::https(origin.host.clone(), origin.port, true);
+        match probe::probe_https(&https, timeout).await {
+            Some(result) if is_credible(&result) => {
+                return ProbeOutcome::Credible(https, result);
+            }
+            Some(_) => saw_response = true,
+            None => {}
+        }
+    }
+    if saw_response {
+        ProbeOutcome::NotCredible
+    } else {
+        ProbeOutcome::Unreachable
     }
 }
 
@@ -245,7 +334,7 @@ impl DiscoveryEngine {
 /// would otherwise make it look like an app — an nginx or Steam `404 Not
 /// Found` is not something to show on a phone), and any page whose title is
 /// itself an error (`Error response`, `Bad Gateway`, …).
-fn is_credible(result: &probe::ProbeResult) -> bool {
+pub fn is_credible(result: &probe::ProbeResult) -> bool {
     if let Some(title) = result.title.as_deref()
         && looks_like_error_page(title)
     {
@@ -346,5 +435,92 @@ mod tests {
         assert!(!is_credible(&result(400, None)));
         assert!(!is_credible(&result(404, None)));
         assert!(!is_credible(&result(502, None)));
+    }
+
+    async fn spawn_tls_fixture(require_host: Option<&'static str>) -> u16 {
+        use std::fs::File;
+        use std::io::BufReader;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/origin");
+        let certs = rustls_pemfile::certs(&mut BufReader::new(
+            File::open(format!("{dir}/fullchain.pem")).unwrap(),
+        ))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        let key = rustls_pemfile::private_key(&mut BufReader::new(
+            File::open(format!("{dir}/key.pem")).unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let n = tls.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(host) = require_host
+                        && !req.contains(&format!("Host: {host}"))
+                    {
+                        let _ = tls
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let body = b"<html><head><title>HTTPS Fixture</title></head></html>";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(head.as_bytes()).await;
+                    let _ = tls.write_all(body).await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn https_listener_falls_back_from_http_and_preserves_vhost() {
+        let port = spawn_tls_fixture(None).await;
+        let plain = Origin::http("127.0.0.1", port);
+        match probe_candidate(&plain, true, true, Duration::from_secs(2)).await {
+            ProbeOutcome::Credible(origin, result) => {
+                assert_eq!(origin.scheme, crate::discovery::model::Scheme::Https);
+                assert!(origin.insecure);
+                assert_eq!(result.title.as_deref(), Some("HTTPS Fixture"));
+            }
+            _ => panic!("expected the HTTPS probe to classify the TLS server"),
+        }
+
+        // Explicit vhost + insecure TLS works and sends the virtual host.
+        let vhost_port = spawn_tls_fixture(Some("wiki-6f1a2b3c.r.pulsealkaid.com")).await;
+        let vhost = Origin::https("wiki-6f1a2b3c.r.pulsealkaid.com", vhost_port, true);
+        let result = probe::probe_https(&vhost, Duration::from_secs(2))
+            .await
+            .expect("probe succeeds");
+        assert_eq!(result.status, 200);
+        assert_eq!(result.title.as_deref(), Some("HTTPS Fixture"));
+
+        // A verified client rejects the self-signed fixture certificate.
+        let verified = Origin::https("wiki-6f1a2b3c.r.pulsealkaid.com", vhost_port, false);
+        assert!(
+            probe::probe_https(&verified, Duration::from_millis(500))
+                .await
+                .is_none()
+        );
     }
 }

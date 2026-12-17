@@ -3,9 +3,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use raemote::catalog::slugify;
 use raemote::config::{self, AppConfig};
 use raemote::discovery::listener::Skipped;
 use raemote::discovery::model::Origin;
+use raemote::discovery::probe;
 use raemote::ipc::unix::IpcClient;
 use raemote::ipc::{self, AppInfoResponse, Request, Response, StatusResponse};
 
@@ -160,6 +162,31 @@ enum Commands {
     Apps {
         #[command(subcommand)]
         command: AppsCommands,
+    },
+    /// Expose a local port or reverse-proxy URL to paired devices
+    Expose {
+        /// Port number or http(s):// URL (the URL host is sent as Host/SNI and connects to loopback)
+        target: String,
+        /// App name shown in the catalog (default: the page title, else app-PORT)
+        #[arg(long)]
+        name: Option<String>,
+        /// Skip TLS certificate verification for a local/self-signed HTTPS target
+        #[arg(long)]
+        insecure: bool,
+        /// Expire this runtime entry after this many seconds
+        #[arg(long, value_name = "SECS", conflicts_with = "persist")]
+        ttl: Option<u64>,
+        /// Write the entry into config [[apps]] instead of runtime memory
+        #[arg(long)]
+        persist: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a runtime exposed app (use `raemote apps remove` for config apps)
+    Unexpose {
+        /// App name
+        name: String,
     },
     /// Run a discovery scan and list the resulting apps
     Discover {
@@ -512,9 +539,7 @@ async fn run(cli: Cli) -> Result<()> {
             AlertsCommands::Deadline { command } => match command {
                 DeadlineCommands::Add { name, date } => cmd_alerts_deadline_add(&name, &date).await,
                 DeadlineCommands::List { json } => cmd_alerts_deadline_list(json),
-                DeadlineCommands::Remove { name } => {
-                    cmd_alerts_deadline_remove(&name).await
-                }
+                DeadlineCommands::Remove { name } => cmd_alerts_deadline_remove(&name).await,
             },
             AlertsCommands::Status { json } => cmd_alerts_status(json),
         },
@@ -572,6 +597,15 @@ async fn run(cli: Cli) -> Result<()> {
             AppsCommands::Hide { target } => cmd_apps_hide(&target).await,
             AppsCommands::Unhide { target } => cmd_apps_unhide(&target).await,
         },
+        Commands::Expose {
+            target,
+            name,
+            insecure,
+            ttl,
+            persist,
+            json,
+        } => cmd_expose(&target, name.as_deref(), insecure, ttl, persist, json).await,
+        Commands::Unexpose { name } => cmd_unexpose(&name).await,
         Commands::Discover { json, verbose } => cmd_discover(json, verbose).await,
         Commands::Logs { lines, follow } => cmd_logs(lines, follow).await,
         Commands::Doctor { json, verbose } => cmd_doctor(json, verbose).await,
@@ -1315,7 +1349,11 @@ async fn cmd_devices_access(
                 parts.push(format_scope(&scope));
             }
             if let Some(ssh) = allow_ssh {
-                parts.push(if ssh { "ssh granted".into() } else { "ssh off".into() });
+                parts.push(if ssh {
+                    "ssh granted".into()
+                } else {
+                    "ssh off".into()
+                });
             }
             println!("set access for {node_id} to: {}", parts.join(", "));
             Ok(())
@@ -1393,10 +1431,7 @@ async fn cmd_notify(
                         );
                     }
                 }
-                println!(
-                    "{} delivered, {} failed",
-                    outcome.delivered, outcome.failed
-                );
+                println!("{} delivered, {} failed", outcome.delivered, outcome.failed);
                 Ok(())
             }
             Response::Error(message) => Err(anyhow::anyhow!("{message}")),
@@ -1557,7 +1592,11 @@ async fn cmd_webhook_status(json: bool) -> Result<()> {
     }
     println!(
         "webhook  : {}",
-        if cfg.webhook.enabled { "enabled" } else { "disabled" }
+        if cfg.webhook.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
     );
     println!("bind     : {}", cfg.webhook.bind);
     println!("url      : {url}");
@@ -1634,7 +1673,9 @@ async fn cmd_alerts_deadline_remove(name: &str) -> Result<()> {
     let path = config::config_path(None)?;
     let mut cfg = config::load(&path)?;
     let before = cfg.alerts.deadlines.len();
-    cfg.alerts.deadlines.retain(|deadline| deadline.name != name);
+    cfg.alerts
+        .deadlines
+        .retain(|deadline| deadline.name != name);
     if cfg.alerts.deadlines.len() == before {
         return Err(anyhow::anyhow!("no deadline named \"{name}\""));
     }
@@ -1682,7 +1723,11 @@ fn cmd_alerts_status(json: bool) -> Result<()> {
     }
     println!(
         "alerts   : {}",
-        if cfg.alerts.enabled { "enabled" } else { "disabled" }
+        if cfg.alerts.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
     );
     println!(
         "disk     : alert at {}% used on {}",
@@ -3004,7 +3049,10 @@ async fn cmd_apps_list() -> Result<()> {
         println!("no apps configured (daemon not running)");
     } else {
         for app in &cfg.apps {
-            println!("{:<24} {:<10} port={}", app.name, "manual", app.port);
+            match &app.url {
+                Some(url) => println!("{:<24} {:<10} {url}", app.name, "manual"),
+                None => println!("{:<24} {:<10} port={}", app.name, "manual", app.port),
+            }
         }
     }
     Ok(())
@@ -3066,6 +3114,9 @@ fn print_skipped(skipped: &[Skipped]) {
     if skipped.len() > LIMIT {
         println!("  ... and {} more", skipped.len() - LIMIT);
     }
+    println!();
+    println!("hint: an app behind a reverse-proxy vhost or on another port can be added with:");
+    println!("  raemote expose https://<host>[:port] --name <name>");
 }
 
 fn print_apps(apps: &[AppInfoResponse]) {
@@ -3091,10 +3142,7 @@ async fn cmd_apps_add(name: &str, port: u16) -> Result<()> {
         eprintln!("app '{name}' already exists");
         std::process::exit(1);
     }
-    cfg.apps.push(AppConfig {
-        name: name.to_string(),
-        port,
-    });
+    cfg.apps.push(AppConfig::from_port(name, port));
     config::validate(&cfg)?;
     save_and_wait(&cfg, |apps| apps.iter().any(|a| a.name == name)).await?;
     println!("added app {name} on port {port}");
@@ -3113,6 +3161,145 @@ async fn cmd_apps_remove(name: &str) -> Result<()> {
     save_and_wait(&cfg, |apps| !apps.iter().any(|a| a.name == name)).await?;
     println!("removed app {name}");
     Ok(())
+}
+
+async fn cmd_expose(
+    target: &str,
+    name: Option<&str>,
+    insecure: bool,
+    ttl: Option<u64>,
+    persist: bool,
+    json: bool,
+) -> Result<()> {
+    let target = target.trim();
+    let (origin, persist_url, persist_port) = if target.contains("://") {
+        let origin = Origin::parse_url(target, insecure)?;
+        let url = format!("{}://{}/", origin.scheme.as_str(), origin.authority());
+        (origin, Some(url), 0u16)
+    } else {
+        let port = target.parse::<u16>().with_context(|| {
+            format!("expected a port number or an http(s):// URL, got '{target}'")
+        })?;
+        if port == 0 {
+            anyhow::bail!("port must be > 0");
+        }
+        (Origin::http("127.0.0.1", port), None, port)
+    };
+
+    let result = probe::probe_origin(&origin, Duration::from_secs(3))
+        .await
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not reach {}://{} (is the app running? for a local HTTPS certificate try --insecure)",
+                origin.scheme.as_str(),
+                origin.authority()
+            )
+        })?;
+    if !raemote::discovery::is_credible(&result) {
+        anyhow::bail!(
+            "{}://{} answered HTTP {} but does not look like a web app (wrong Host/vhost or an error page)",
+            origin.scheme.as_str(),
+            origin.authority(),
+            result.status
+        );
+    }
+
+    let requested = name
+        .map(slugify)
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            result
+                .title
+                .as_deref()
+                .map(slugify)
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_else(|| format!("app-{}", origin.port));
+    let url = format!("{}://{}", origin.scheme.as_str(), origin.authority());
+
+    if persist {
+        let path = config::config_path(None)?;
+        let mut cfg = config::load(&path)?;
+        if cfg.apps.iter().any(|a| a.name == requested) {
+            anyhow::bail!("app '{requested}' already exists in config; remove it first");
+        }
+        cfg.apps.push(AppConfig {
+            name: requested.clone(),
+            port: persist_port,
+            url: persist_url,
+            insecure: matches!(origin.scheme, raemote::discovery::model::Scheme::Https) && insecure,
+        });
+        config::validate(&cfg)?;
+        if daemon_running() {
+            let _ = ipc_request(Request::Unexpose {
+                name: requested.clone(),
+            })
+            .await;
+        }
+        save_and_wait(&cfg, |apps| {
+            apps.iter()
+                .any(|a| a.name == requested && a.source == "manual")
+        })
+        .await?;
+    } else {
+        if !daemon_running() {
+            anyhow::bail!("daemon is not running; start it or use `raemote expose --persist`");
+        }
+        match ipc_request(Request::Expose {
+            name: requested.clone(),
+            url: url.clone(),
+            insecure: origin.insecure,
+            ttl_secs: ttl,
+            title: result.title.clone(),
+            icon: result.icon.clone(),
+        })
+        .await?
+        {
+            Response::Ok => {}
+            Response::Error(err) => anyhow::bail!("{err}"),
+            resp => anyhow::bail!("unexpected response: {resp:?}"),
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "name": requested,
+                "url": url,
+                "source": if persist { "manual" } else { "exposed" },
+                "persistent": persist,
+                "expires_in_secs": ttl,
+            })
+        );
+    } else if persist {
+        println!("configured app {requested} -> {url}");
+    } else if let Some(secs) = ttl {
+        println!("exposed app {requested} -> {url} (runtime, expires in {secs}s)");
+    } else {
+        println!(
+            "exposed app {requested} -> {url} (runtime; remove with `raemote unexpose {requested}`)"
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_unexpose(name: &str) -> Result<()> {
+    if !daemon_running() {
+        anyhow::bail!("daemon is not running");
+    }
+    match ipc_request(Request::Unexpose {
+        name: name.to_string(),
+    })
+    .await?
+    {
+        Response::Ok => {
+            println!("unexposed {name}");
+            Ok(())
+        }
+        Response::Error(err) => anyhow::bail!("{err}"),
+        resp => anyhow::bail!("unexpected response: {resp:?}"),
+    }
 }
 
 /// Resolve a CLI argument to an origin: `host:port`, a bare loopback port, or a

@@ -372,9 +372,11 @@ raemote connect [<uri|node-id|nickname|prefix>]  # browse apps in a local web UI
 raemote ssh [--proxy] [user@]<node-id|nickname|prefix>  # --proxy for scp/sftp
 raemote servers list                  # remembered servers for connect/ssh
 raemote servers rename <id|prefix> <nickname>
-raemote apps list                     # what was found, plus manual entries
+raemote apps list                     # what was found, plus manual/exposed entries
 raemote apps add <name> <port>        # pin an app discovery missed
 raemote apps hide <name|host:port>    # hide a false positive (unhide restores it)
+raemote expose <port|url> [--name N] [--insecure] [--ttl SECS] [--persist]
+raemote unexpose <name>               # remove a runtime exposed app
 raemote devices list                  # paired devices (with each one's access)
 raemote devices rename <node-id> "Leo's iPhone"
 raemote devices revoke <node-id>      # cut a device off
@@ -394,8 +396,17 @@ raemote stop | start | restart
 ## Notes
 
 - **Discovery** is automatic and temporary; `raemote apps add` entries are
-  permanent. An app must answer `GET /` like a web page — `raemote discover
-  --verbose` lists every listener that was skipped and why.
+  permanent. The daemon lists loopback/wildcard listeners and probes each new
+  port over HTTP, falling back to HTTPS (local certificates are accepted for
+  discovered listeners). An app must answer `GET /` like a web page — `raemote
+  discover --verbose` lists every listener that was skipped and why.
+- **Apps behind a reverse proxy or on another port:** use `raemote expose
+  https://wiki.internal:443 --name wiki` (the URL host is sent as `Host` and
+  TLS SNI, while the connection still goes to loopback; public certificates are
+  verified, or pass `--insecure` for a local/self-signed one). Runtime entries
+  last until the daemon restarts; add `--ttl <secs>` to expire sooner or
+  `--persist` to write `[[apps]]` (with an optional `url` and `insecure`) to
+  config. `raemote unexpose <name>` removes a runtime entry.
 - **Per-device access**: by default a paired device reaches every app. Mint a
   restricted link with `raemote pair --ports 3000,8080`, or change a paired
   device with `raemote devices access <node-id> --ports …` (`--all` restores

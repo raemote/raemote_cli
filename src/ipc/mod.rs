@@ -114,8 +114,28 @@ pub enum Request {
         /// The new name; empty clears it.
         name: String,
     },
-    /// List the merged catalog (manual + discovered apps).
+    /// List the merged catalog (manual + exposed + discovered apps).
     ListApps,
+    /// Add or update a runtime-only exposed app.
+    Expose {
+        /// Catalog name.
+        name: String,
+        /// Target origin URL (`http://…` or `https://…`).
+        url: String,
+        /// Skip TLS verification for a local HTTPS certificate.
+        insecure: bool,
+        /// Optional lifetime in seconds.
+        ttl_secs: Option<u64>,
+        /// Page title found while validating the target.
+        title: Option<String>,
+        /// Same-origin icon path found while validating the target.
+        icon: Option<String>,
+    },
+    /// Remove a runtime exposed app.
+    Unexpose {
+        /// Catalog name.
+        name: String,
+    },
     /// Trigger a discovery scan and return the resulting catalog.
     DiscoverNow,
     /// Trigger a discovery scan and return the catalog plus why listening
@@ -269,9 +289,9 @@ pub struct AppInfoResponse {
     pub host: String,
     /// Catalog port.
     pub port: u16,
-    /// Scheme (`http`).
+    /// Scheme (`http` or `https`).
     pub scheme: String,
-    /// `manual` or `discovered`.
+    /// `manual`, `exposed`, or `discovered`.
     pub source: String,
     /// Page title, when known.
     pub title: Option<String>,

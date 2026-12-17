@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 pub enum Scheme {
     /// Plain HTTP.
     Http,
-    // Https is reserved for a future iteration (see discovery.https_probe).
+    /// HTTPS, including locally self-signed reverse proxies when configured.
+    Https,
 }
 
 impl Scheme {
@@ -18,6 +19,7 @@ impl Scheme {
     pub fn as_str(self) -> &'static str {
         match self {
             Scheme::Http => "http",
+            Scheme::Https => "https",
         }
     }
 }
@@ -28,10 +30,16 @@ impl Scheme {
 pub struct Origin {
     /// Transport scheme.
     pub scheme: Scheme,
-    /// Host without brackets.
+    /// Logical host (the HTTP `Host` header and TLS server name), without
+    /// brackets. For a reverse-proxy vhost this is the virtual hostname while
+    /// the TCP connection still goes to loopback.
     pub host: String,
     /// TCP port.
     pub port: u16,
+    /// Whether TLS certificate verification is skipped (loopback/local
+    /// reverse proxies with self-signed certificates). Never used for plain
+    /// HTTP.
+    pub insecure: bool,
 }
 
 impl Origin {
@@ -41,7 +49,74 @@ impl Origin {
             scheme: Scheme::Http,
             host: host.into(),
             port,
+            insecure: false,
         }
+    }
+
+    /// An HTTPS origin.
+    pub fn https(host: impl Into<String>, port: u16, insecure: bool) -> Self {
+        Self {
+            scheme: Scheme::Https,
+            host: host.into(),
+            port,
+            insecure,
+        }
+    }
+
+    /// The host to open the TCP connection to. Raemote only reaches apps on
+    /// the server itself: IP literals are dialed directly (a LAN bind is kept),
+    /// while hostname origins are virtual hosts routed to loopback.
+    pub fn connect_host(&self) -> &str {
+        if self.host.parse::<std::net::IpAddr>().is_ok() {
+            &self.host
+        } else {
+            "127.0.0.1"
+        }
+    }
+
+    /// Parse an `http://` or `https://` base URL for `raemote expose`.
+    ///
+    /// Only an origin (no path, query, fragment, or credentials) is accepted.
+    /// The host is preserved as the virtual host / TLS server name; the TCP
+    /// connection always goes to the local machine.
+    pub fn parse_url(raw: &str, insecure: bool) -> anyhow::Result<Self> {
+        let raw = raw.trim();
+        let url = url::Url::parse(raw).map_err(|e| anyhow::anyhow!("invalid URL '{raw}': {e}"))?;
+        let scheme = match url.scheme() {
+            "http" => Scheme::Http,
+            "https" => Scheme::Https,
+            other => anyhow::bail!("unsupported scheme '{other}' (use http:// or https://)"),
+        };
+        if !url.username().is_empty() || url.password().is_some() {
+            anyhow::bail!("URL must not contain credentials");
+        }
+        if url.path() != "/" && !url.path().is_empty() {
+            anyhow::bail!("URL must be an origin without a path");
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            anyhow::bail!("URL must not contain a query or fragment");
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("URL has no host"))?
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
+        if host.is_empty() || matches!(host.as_str(), "0.0.0.0" | "::") {
+            anyhow::bail!("URL host must name a local or virtual host");
+        }
+        let port = url.port_or_known_default().unwrap_or(match scheme {
+            Scheme::Http => 80,
+            Scheme::Https => 443,
+        });
+        if port == 0 {
+            anyhow::bail!("URL port must not be 0");
+        }
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            insecure: matches!(scheme, Scheme::Https) && insecure,
+        })
     }
 
     /// `host:port`, bracketing IPv6 literals for use in URLs.
@@ -152,6 +227,24 @@ mod tests {
         assert_eq!(Origin::local_host(lo6), "::1");
         let lan: SocketAddr = "192.168.1.5:8080".parse().unwrap();
         assert_eq!(Origin::local_host(lan), "192.168.1.5");
+    }
+
+    #[test]
+    fn parse_url_preserves_vhost_and_rejects_paths() {
+        let https = Origin::parse_url("https://Wiki.Lan:8443/", true).unwrap();
+        assert_eq!(https.scheme, Scheme::Https);
+        assert_eq!(https.host, "wiki.lan");
+        assert_eq!(https.port, 8443);
+        assert!(https.insecure);
+        assert_eq!(https.connect_host(), "127.0.0.1");
+        assert_eq!(https.authority(), "wiki.lan:8443");
+
+        let http = Origin::parse_url("http://127.0.0.1:3000", true).unwrap();
+        assert!(!http.insecure, "insecure only applies to HTTPS");
+        assert_eq!(http.connect_host(), "127.0.0.1");
+        assert!(Origin::parse_url("https://example.test/path", false).is_err());
+        assert!(Origin::parse_url("ftp://example.test", false).is_err());
+        assert!(Origin::parse_url("https://user:pass@example.test", false).is_err());
     }
 
     #[test]

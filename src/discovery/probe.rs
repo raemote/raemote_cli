@@ -15,7 +15,6 @@
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 
 use super::model::Origin;
@@ -45,12 +44,12 @@ pub struct ProbeResult {
 }
 
 /// Probe `origin` with a bounded `GET /` (following same-origin redirects) and
-/// decide whether it is an HTTP server. Returns `None` if it is not HTTP or the
-/// total budget elapses.
+/// decide whether it serves HTTP or HTTPS. Returns `None` if it is not the
+/// expected protocol or the total budget elapses.
 ///
 /// Whatever arrived is parsed even if the peer keeps the socket open past the
 /// budget, so a slow-but-real server is still classified.
-pub async fn probe_http(origin: &Origin, budget: Duration) -> Option<ProbeResult> {
+pub async fn probe_origin(origin: &Origin, budget: Duration) -> Option<ProbeResult> {
     let deadline = Instant::now() + budget;
     let mut path = "/".to_string();
 
@@ -87,6 +86,17 @@ pub async fn probe_http(origin: &Origin, budget: Duration) -> Option<ProbeResult
     None
 }
 
+/// Probe a plain HTTP origin (kept as the name used by existing callers).
+pub async fn probe_http(origin: &Origin, budget: Duration) -> Option<ProbeResult> {
+    probe_origin(origin, budget).await
+}
+
+/// Probe an HTTPS origin. Certificate verification follows `origin.insecure`
+/// (discovered local listeners and `--insecure` targets skip it).
+pub async fn probe_https(origin: &Origin, budget: Duration) -> Option<ProbeResult> {
+    probe_origin(origin, budget).await
+}
+
 /// One HTTP exchange, without redirect handling.
 struct RawResponse {
     status: u16,
@@ -98,12 +108,7 @@ struct RawResponse {
 }
 
 async fn request(origin: &Origin, path: &str, budget: Duration) -> Option<RawResponse> {
-    let mut stream = match timeout_at(
-        Instant::now() + budget,
-        TcpStream::connect((origin.host.as_str(), origin.port)),
-    )
-    .await
-    {
+    let mut stream = match timeout_at(Instant::now() + budget, crate::tls::connect(origin)).await {
         Ok(Ok(stream)) => stream,
         _ => return None,
     };
@@ -208,6 +213,9 @@ fn same_origin_path(origin: &Origin, base_path: &str, location: &str) -> Option<
     );
     let target = url::Url::parse(&base).ok()?.join(location).ok()?;
 
+    if target.scheme() != origin.scheme.as_str() {
+        return None;
+    }
     let host = target.host_str()?.trim_matches(|c| c == '[' || c == ']');
     if !host.eq_ignore_ascii_case(&origin.host) {
         return None;

@@ -106,6 +106,11 @@ empty rather than repeating or blocking alerts.
     The wildcard certificate's private key is published on purpose: the
     `*.r.pulsealkaid.com` namespace only resolves to loopback, so possessing
     the key enables no network man-in-the-middle.
+12. **Loopback-only upstreams.** Upstream connections, including HTTPS
+    reverse-proxy vhosts, always dial loopback; the URL host is only the HTTP
+    `Host` header and TLS server name. `raemote expose https://…` verifies
+    certificates by default; `--insecure` and automatic discovery of local
+    HTTPS listeners skip verification for self-signed loopback certificates.
 
 ## What Raemote does not protect
 
@@ -145,13 +150,17 @@ empty rather than repeating or blocking alerts.
 | Duplicate daemons | Single-instance OS lock on `~/.raemote/daemon.lock` |
 | Local log disclosure | Logs under `~/.raemote`, rotating and capped |
 | Outbound proxy trust | Optional and explicit; proxies iroh relay/discovery HTTP(S) only |
+| Upstream TLS verification | `raemote expose https://…` verifies against OS roots; `--insecure` is explicit; connections stay on loopback |
 | Push forgery or replay | Server bearer token + Ed25519 signature, timestamp, single-use nonce, node binding |
 | Plaintext exposure to relay/APNs | AES-256-GCM per-device envelope; only routing metadata leaves the pair |
 
 ## Assumptions and limitations
 
 - **No independent audit yet.** Early releases should be treated accordingly.
-- **HTTP-only discovery and proxying.** HTTPS origins are not supported yet.
+- **Reverse-proxy vhosts are added explicitly.** Discovery sees listening
+  sockets, not virtual hosts; add `raemote expose https://host[:port]` for a
+  vhost. Local HTTPS certificates are accepted for discovered listeners; use
+  the default verified mode for any public certificate.
 - **Device names are display-only.** Access is keyed on node id.
 - **macOS visibility.** Without root, discovery sees only the current user's
   processes.

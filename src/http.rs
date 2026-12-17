@@ -19,7 +19,6 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, VarInt};
@@ -38,6 +37,7 @@ use crate::discovery::model::Origin;
 use crate::iroh_stream::IrohStream;
 use crate::push::envelope::NotifyTarget;
 use crate::push::{NotifyRequest, PushError, PushErrorKind, PushService, RegisterRequest};
+use crate::tls::LocalConnector;
 
 /// ALPN for serving the HTTP API to authorized clients only.
 pub const SERVE_ALPN: &[u8] = b"raemote/0";
@@ -180,7 +180,9 @@ impl DiscoveryHandle {
 
 /// Shared state for every request served over an iroh stream.
 pub struct AppState {
-    client: Client<HttpConnector, ResBody>,
+    client: Client<LocalConnector, ResBody>,
+    /// Client that skips TLS verification for loopback/self-signed origins.
+    insecure_client: Client<LocalConnector, ResBody>,
     config: Arc<RwLock<Config>>,
     catalog: Arc<RwLock<Catalog>>,
     /// This server's own node id, needed to build pairing/invitation URIs.
@@ -207,9 +209,12 @@ impl AppState {
         node_id: EndpointId,
         discovery: Option<DiscoveryHandle>,
     ) -> Self {
-        let client = Client::builder(TokioExecutor::new()).build_http();
+        let client = Client::builder(TokioExecutor::new()).build(LocalConnector::new(false));
+        let insecure_client =
+            Client::builder(TokioExecutor::new()).build(LocalConnector::new(true));
         Self {
             client,
+            insecure_client,
             config,
             catalog,
             node_id,
@@ -560,9 +565,10 @@ async fn handle(
                 return Ok(push_unavailable());
             };
             return Ok(match push.usage().await {
-                Ok(usage) => {
-                    json_response(StatusCode::OK, serde_json::to_value(usage).unwrap_or_default())
-                }
+                Ok(usage) => json_response(
+                    StatusCode::OK,
+                    serde_json::to_value(usage).unwrap_or_default(),
+                ),
                 Err(err) => push_error_response(&err),
             });
         }
@@ -687,7 +693,12 @@ fn push_unavailable() -> Response<ResBody> {
 }
 
 fn method_not_allowed(usage: &str) -> Response<ResBody> {
-    error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", usage, None)
+    error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        usage,
+        None,
+    )
 }
 /// Trigger an immediate discovery scan (if wired) and wait briefly for it to
 /// finish, then return the refreshed catalog.
@@ -1022,9 +1033,7 @@ fn resolve_invite_ssh(
     restricted: bool,
 ) -> std::result::Result<bool, &'static str> {
     match (requested, restricted) {
-        (Some(true), _) if !inviter_ssh => {
-            Err("the inviter does not have an SSH grant to pass on")
-        }
+        (Some(true), _) if !inviter_ssh => Err("the inviter does not have an SSH grant to pass on"),
         (Some(value), _) => Ok(value),
         (None, false) => Ok(inviter_ssh),
         (None, true) => Ok(false),
@@ -1105,8 +1114,7 @@ async fn proxy_upgrade(
     // buffered proxy path, so an origin that accepts and stalls cannot wedge a
     // per-node stream slot indefinitely.
     let handshake = tokio::time::timeout(PROXY_TIMEOUT, async {
-        let mut upstream =
-            tokio::net::TcpStream::connect((origin.host.as_str(), origin.port)).await?;
+        let mut upstream = crate::tls::connect(origin).await?;
         upstream.write_all(head.as_bytes()).await?;
 
         // Read the origin's response head (through CRLFCRLF).
@@ -1307,7 +1315,12 @@ async fn proxy(
     let body = body.map_err(io::Error::other).boxed();
     let upstream_req = builder.body(body).map_err(io::Error::other)?;
 
-    match tokio::time::timeout(PROXY_TIMEOUT, state.client.request(upstream_req)).await {
+    let client = if origin.insecure {
+        &state.insecure_client
+    } else {
+        &state.client
+    };
+    match tokio::time::timeout(PROXY_TIMEOUT, client.request(upstream_req)).await {
         Ok(Ok(response)) => {
             let (mut parts, body) = response.into_parts();
             let mut headers = hyper::HeaderMap::new();
@@ -1631,13 +1644,19 @@ mod tests {
     #[test]
     fn endpoint_parse_covers_every_hub_route_and_app_shape() {
         assert_eq!(Endpoint::parse("/_hub/push"), Some(Endpoint::Push));
-        assert_eq!(Endpoint::parse("/_hub/push/enroll"), Some(Endpoint::PushEnroll));
+        assert_eq!(
+            Endpoint::parse("/_hub/push/enroll"),
+            Some(Endpoint::PushEnroll)
+        );
         assert_eq!(
             Endpoint::parse("/_hub/push/credential"),
             Some(Endpoint::PushCredential)
         );
         assert_eq!(Endpoint::parse("/_hub/push/test"), Some(Endpoint::PushTest));
-        assert_eq!(Endpoint::parse("/_hub/push/usage"), Some(Endpoint::PushUsage));
+        assert_eq!(
+            Endpoint::parse("/_hub/push/usage"),
+            Some(Endpoint::PushUsage)
+        );
         assert_eq!(Endpoint::parse("/_hub/catalog"), Some(Endpoint::Catalog));
         assert_eq!(Endpoint::parse("/_hub/discover"), Some(Endpoint::Discover));
         assert_eq!(Endpoint::parse("/_hub/info"), Some(Endpoint::Info));
@@ -1665,7 +1684,13 @@ mod tests {
                 sub_path: "a/b?x=1".into()
             })
         );
-        assert_eq!(Endpoint::parse("/app/"), Some(Endpoint::App { name: String::new(), sub_path: String::new() }));
+        assert_eq!(
+            Endpoint::parse("/app/"),
+            Some(Endpoint::App {
+                name: String::new(),
+                sub_path: String::new()
+            })
+        );
         assert_eq!(Endpoint::parse("/nope"), None);
         assert_eq!(Endpoint::parse("/app"), None);
     }
@@ -1673,15 +1698,43 @@ mod tests {
     #[test]
     fn push_errors_map_to_one_stable_status_and_code() {
         let cases = [
-            (PushErrorKind::NotRegistered, StatusCode::CONFLICT, "push_not_registered"),
-            (PushErrorKind::Disabled, StatusCode::SERVICE_UNAVAILABLE, "push_disabled"),
-            (PushErrorKind::InvalidTarget, StatusCode::BAD_REQUEST, "invalid_target"),
-            (PushErrorKind::SshDisabled, StatusCode::BAD_REQUEST, "ssh_disabled"),
-            (PushErrorKind::PayloadTooLarge, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
-            (PushErrorKind::QuotaExceeded, StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
+            (
+                PushErrorKind::NotRegistered,
+                StatusCode::CONFLICT,
+                "push_not_registered",
+            ),
+            (
+                PushErrorKind::Disabled,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "push_disabled",
+            ),
+            (
+                PushErrorKind::InvalidTarget,
+                StatusCode::BAD_REQUEST,
+                "invalid_target",
+            ),
+            (
+                PushErrorKind::SshDisabled,
+                StatusCode::BAD_REQUEST,
+                "ssh_disabled",
+            ),
+            (
+                PushErrorKind::PayloadTooLarge,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+            ),
+            (
+                PushErrorKind::QuotaExceeded,
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota_exceeded",
+            ),
             (PushErrorKind::DeviceGone, StatusCode::GONE, "device_gone"),
             (PushErrorKind::Relay, StatusCode::BAD_GATEWAY, "relay_error"),
-            (PushErrorKind::Invalid, StatusCode::BAD_REQUEST, "push_error"),
+            (
+                PushErrorKind::Invalid,
+                StatusCode::BAD_REQUEST,
+                "push_error",
+            ),
         ];
         for (kind, status, code) in cases {
             assert_eq!(push_error_status_code(kind), (status, code));
@@ -1918,13 +1971,7 @@ mod tests {
 
         // Manual apps are not probed, so they carry no icon (the client then
         // falls back to `/favicon.ico`).
-        let manual = Catalog::rebuild(
-            &[crate::config::AppConfig {
-                name: "manual".into(),
-                port: 8080,
-            }],
-            &[],
-        );
+        let manual = Catalog::rebuild(&[crate::config::AppConfig::from_port("manual", 8080)], &[]);
         let json = catalog_app_json(&manual.apps()[0]);
         assert!(json["icon"].is_null());
     }
@@ -2106,10 +2153,7 @@ mod tests {
     fn test_catalog() -> Catalog {
         use crate::discovery::model::DiscoveredApp;
         Catalog::rebuild(
-            &[crate::config::AppConfig {
-                name: "manual".into(),
-                port: 9000,
-            }],
+            &[crate::config::AppConfig::from_port("manual", 9000)],
             &[
                 DiscoveredApp {
                     origin: crate::discovery::model::Origin::http("127.0.0.1", 3000),

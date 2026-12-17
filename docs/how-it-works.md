@@ -74,18 +74,29 @@ A rebuild waits for active sessions to end, then backs off from 5 minutes up to
 
 Every `discovery.interval_secs` (default 30 s), the daemon reads the OS
 listening-socket table, filters out non-web ports/processes and local proxies,
-and probes new origins with a single `GET /`. Apps that look like web pages are
-added to the catalog. Nothing is port-scanned and nothing is exposed publicly.
+and probes new origins with a single `GET /`, falling back to HTTPS when plain
+HTTP is not a credible web app. Discovered HTTPS listeners use a permissive
+TLS client because local reverse proxies commonly use self-signed certificates.
+Apps that look like web pages are added to the catalog. Nothing is port-scanned
+and nothing is exposed publicly.
 
-Discovered apps are temporary. You can add or hide entries:
+Discovered apps are temporary. You can add, expose, or hide entries:
 
 ```sh
 raemote apps add myserver 8080
 raemote apps hide 127.0.0.1:10808
+raemote expose 5000 --name scratch            # runtime-only, until restart
+raemote expose https://wiki.internal --name wiki  # vhost / reverse proxy
+raemote expose 5000 --persist                 # write a [[apps]] entry
+raemote unexpose scratch
 ```
 
-`raemote discover --verbose` explains why each listener was included or
-skipped.
+`raemote expose` validates the target by probing it first. A URL host is sent
+as the HTTP `Host` header and TLS server name while the socket connects to
+loopback, so reverse-proxy vhosts work without DNS or hosts changes. Use
+`--ttl <secs>` for a temporary app (good for agent-generated previews) and
+`--insecure` for a local HTTPS certificate. `raemote discover --verbose`
+explains why each listener was included or skipped.
 
 ## Notifications
 

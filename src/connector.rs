@@ -2411,8 +2411,8 @@ mod tests {
         };
 
         let mut ports = AppPorts::new(node(9), 7788, path.clone());
-        ports.first = 23100;
-        ports.last = 23109;
+        ports.first = 23400;
+        ports.last = 23409;
         let (map, listeners) = ports.assign_all(&apps());
         assert_eq!(map.len(), 2, "both apps got a port");
         let (alpha, beta) = (map["alpha"].port, map["beta"].port);
@@ -2423,7 +2423,7 @@ mod tests {
             format!("alpha-{}.r.pulsealkaid.com", &node(9).to_string()[..8])
         );
         for port in [alpha, beta] {
-            assert!((23100..=23109).contains(&port));
+            assert!((23400..=23409).contains(&port));
         }
         let state = read_state(&path).unwrap();
         assert_eq!(state.ports.get(&format!("{}/alpha", node(9))), Some(&alpha));
@@ -2435,8 +2435,8 @@ mod tests {
         // A fresh run reads the same file and reuses the same ports and slugs.
         drop(listeners);
         let mut ports2 = AppPorts::new(node(9), 7788, path.clone());
-        ports2.first = 23100;
-        ports2.last = 23109;
+        ports2.first = 23400;
+        ports2.last = 23409;
         let (map2, _keep) = ports2.assign_all(&apps());
         assert_eq!(
             map2["alpha"], map["alpha"],
@@ -2452,8 +2452,8 @@ mod tests {
         // A *different* server with the same app names gets its own ports
         // (the NodeId-isolation rule): its keys differ, its origins differ.
         let mut ports3 = AppPorts::new(node(10), 7788, path);
-        ports3.first = 23100;
-        ports3.last = 23109;
+        ports3.first = 23400;
+        ports3.last = 23409;
         let (map3, _keep3) = ports3.assign_all(&apps());
         assert_ne!(map3["alpha"].port, alpha, "two servers stay isolated");
         assert_ne!(map3["alpha"].port, beta);

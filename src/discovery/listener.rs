@@ -194,9 +194,9 @@ pub enum SkipReason {
     ExcludedOrigin,
     /// Another socket already produced this origin.
     Duplicate,
-    /// The HTTP probe got an error status and no page title.
+    /// The probe got an error status and no page title.
     NotCredible,
-    /// The HTTP probe got no usable response at all.
+    /// The probe got no usable HTTP or HTTPS response at all.
     Unreachable,
 }
 
@@ -210,8 +210,8 @@ impl SkipReason {
             Self::NotLocalBind => "bound to a specific address (discovery.loopback_only)",
             Self::ExcludedOrigin => "on discovery.exclude_origins",
             Self::Duplicate => "duplicate origin",
-            Self::NotCredible => "no usable page (error page, or an error status)",
-            Self::Unreachable => "not HTTP / unreachable",
+            Self::NotCredible => "no usable page over HTTP(S) (error page or status)",
+            Self::Unreachable => "not HTTP(S) / unreachable",
         }
     }
 }

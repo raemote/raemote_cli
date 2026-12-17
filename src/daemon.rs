@@ -14,8 +14,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::auth::{AuthState, scope_from_ports};
 use crate::bind::{BIND_ALPN, BindHandler};
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, ExposedApp};
 use crate::config::{self, Config};
+use crate::discovery::model::Origin;
 use crate::discovery::{self, DiscoveryEngine};
 use crate::http::{AppState, DiscoveryHandle, SERVE_ALPN, ServeHandler};
 use crate::ipc::unix::IpcHandler;
@@ -30,6 +31,21 @@ use crate::watchdog::{EndpointHandle, HealRequest, RelayActorSignal, RelayActorW
 
 /// How long `DiscoverNow` waits for a scan to complete.
 const DISCOVER_NOW_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_valid_catalog_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
 
 /// Daemon state shared with the IPC handler.
 #[derive(Clone)]
@@ -54,6 +70,8 @@ struct DaemonState {
     last_scan: Arc<RwLock<Vec<discovery::listener::Skipped>>>,
     /// Push registration and relay orchestration.
     push: Arc<PushService>,
+    /// Runtime-only apps added with `raemote expose`.
+    exposed: Arc<RwLock<Vec<ExposedApp>>>,
 }
 
 impl DaemonState {
@@ -192,7 +210,9 @@ impl IpcHandler for DaemonState {
                          bind.allow_ports and will be reset to it on restart"
                     );
                 }
-                let info = self.auth.mint_token_with_ssh(ttl, fixed.as_deref(), scope, ssh);
+                let info = self
+                    .auth
+                    .mint_token_with_ssh(ttl, fixed.as_deref(), scope, ssh);
                 let uri = info.uri(self.endpoints.id());
                 Response::Token(TokenResponse {
                     uri,
@@ -406,6 +426,83 @@ impl IpcHandler for DaemonState {
                 }
             }
             Request::ListApps => Response::Apps(self.apps_snapshot()),
+            Request::Expose {
+                name,
+                url,
+                insecure,
+                ttl_secs,
+                title,
+                icon,
+            } => {
+                if !is_valid_catalog_name(&name) {
+                    return Response::Error(format!(
+                        "invalid app name '{name}' (use lowercase letters, digits, '-' or '_')"
+                    ));
+                }
+                if matches!(ttl_secs, Some(0)) {
+                    return Response::Error("ttl_secs must be > 0".into());
+                }
+                if self
+                    .config
+                    .read()
+                    .expect("config poisoned")
+                    .apps
+                    .iter()
+                    .any(|a| a.name == name)
+                {
+                    return Response::Error(format!(
+                        "app '{name}' is configured in config; remove it with `raemote apps remove {name}` first"
+                    ));
+                }
+                let origin = match Origin::parse_url(&url, insecure) {
+                    Ok(origin) => origin,
+                    Err(err) => return Response::Error(err.to_string()),
+                };
+                let expires_at_unix = ttl_secs.map(|secs| unix_now().saturating_add(secs));
+                let app = ExposedApp {
+                    name: name.clone(),
+                    origin,
+                    title,
+                    icon,
+                    expires_at_unix,
+                };
+                {
+                    let mut store = self.exposed.write().expect("exposed poisoned");
+                    if let Some(existing) = store.iter_mut().find(|a| a.name == name) {
+                        *existing = app;
+                    } else {
+                        store.push(app);
+                    }
+                }
+                self.discovery.refresh(DISCOVER_NOW_TIMEOUT).await;
+                Response::Ok
+            }
+            Request::Unexpose { name } => {
+                let removed = {
+                    let mut store = self.exposed.write().expect("exposed poisoned");
+                    let before = store.len();
+                    store.retain(|a| a.name != name);
+                    store.len() != before
+                };
+                if !removed {
+                    let configured = self
+                        .config
+                        .read()
+                        .expect("config poisoned")
+                        .apps
+                        .iter()
+                        .any(|a| a.name == name);
+                    return Response::Error(if configured {
+                        format!(
+                            "app '{name}' is configured in config; remove it with `raemote apps remove {name}`"
+                        )
+                    } else {
+                        format!("no exposed app named '{name}'")
+                    });
+                }
+                self.discovery.refresh(DISCOVER_NOW_TIMEOUT).await;
+                Response::Ok
+            }
             Request::DiscoverReport => {
                 // Same scan-and-wait as DiscoverNow, plus the skip report.
                 self.discovery.refresh(DISCOVER_NOW_TIMEOUT).await;
@@ -561,6 +658,7 @@ pub async fn run() -> Result<()> {
     let config = Arc::new(RwLock::new(cfg));
     let config_generation = Arc::new(AtomicU64::new(0));
 
+    let exposed = Arc::new(RwLock::new(Vec::<ExposedApp>::new()));
     let initial_catalog = {
         let cfg = config.read().expect("config poisoned");
         Catalog::rebuild(&cfg.apps, &[])
@@ -742,6 +840,7 @@ pub async fn run() -> Result<()> {
         shutdown.clone(),
         discovery.generation.clone(),
         last_scan.clone(),
+        exposed.clone(),
     );
     let discovery_handle = tokio::spawn(discovery_engine.run());
 
@@ -776,6 +875,7 @@ pub async fn run() -> Result<()> {
         shutdown: shutdown.clone(),
         last_scan,
         push,
+        exposed,
     };
 
     // Spawn IPC server

@@ -17,6 +17,8 @@ use crate::discovery::model::{DiscoveredApp, Origin};
 pub enum AppSource {
     /// Configured by the user in `[[apps]]`.
     Manual,
+    /// Exposed at runtime with `raemote expose`.
+    Exposed,
     /// Found automatically by discovery.
     Discovered,
 }
@@ -26,9 +28,26 @@ impl AppSource {
     pub fn as_str(self) -> &'static str {
         match self {
             AppSource::Manual => "manual",
+            AppSource::Exposed => "exposed",
             AppSource::Discovered => "discovered",
         }
     }
+}
+
+/// A runtime-only app added with `raemote expose` (or persisted into
+/// `[[apps]]` with `--persist`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExposedApp {
+    /// Name used as `/app/{name}`.
+    pub name: String,
+    /// Where to proxy.
+    pub origin: Origin,
+    /// Page title found during validation, when any.
+    pub title: Option<String>,
+    /// Same-origin icon path found during validation, when known.
+    pub icon: Option<String>,
+    /// Unix expiry for `--ttl`; `None` lives until unexposed/daemon restart.
+    pub expires_at_unix: Option<u64>,
 }
 
 /// A routable app entry: `/app/{name}` proxies to `origin`.
@@ -100,13 +119,29 @@ impl Catalog {
         discovered: &[DiscoveredApp],
         previous: &HashMap<String, Origin>,
     ) -> Self {
-        let mut apps = Vec::with_capacity(manual.len() + discovered.len());
+        Self::rebuild_with_exposed(manual, &[], discovered, previous)
+    }
+
+    /// [`Catalog::rebuild_with_pins`] including runtime exposed entries.
+    ///
+    /// Priority: manual config > runtime exposed > discovered. Manual and
+    /// exposed entries shadow discovered apps on the same authority, and
+    /// discovered names are de-duplicated around them.
+    pub fn rebuild_with_exposed(
+        manual: &[AppConfig],
+        exposed: &[ExposedApp],
+        discovered: &[DiscoveredApp],
+        previous: &HashMap<String, Origin>,
+    ) -> Self {
+        let mut apps = Vec::with_capacity(manual.len() + exposed.len() + discovered.len());
         let mut used: HashSet<String> = HashSet::new();
-        let mut manual_origins: HashSet<Origin> = HashSet::new();
+        let mut manual_origins: HashSet<(String, u16)> = HashSet::new();
 
         for app in manual {
-            let origin = Origin::http("127.0.0.1", app.port);
-            manual_origins.insert(origin.clone());
+            let origin = app
+                .origin()
+                .unwrap_or_else(|_| Origin::http("127.0.0.1", app.port));
+            manual_origins.insert((origin.host.clone(), origin.port));
             used.insert(app.name.clone());
             apps.push(CatalogApp {
                 name: app.name.clone(),
@@ -119,10 +154,31 @@ impl Catalog {
             });
         }
 
+        let mut exposed_sorted: Vec<&ExposedApp> = exposed.iter().collect();
+        exposed_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        for app in exposed_sorted {
+            if !used.insert(app.name.clone()) {
+                continue;
+            }
+            manual_origins.insert((app.origin.host.clone(), app.origin.port));
+            apps.push(CatalogApp {
+                name: app.name.clone(),
+                title: app.title.clone(),
+                icon: app.icon.clone(),
+                origin: app.origin.clone(),
+                source: AppSource::Exposed,
+                process: None,
+                pid: None,
+            });
+        }
+
         // `discovered` comes from a HashMap, so sort it first: otherwise which
         // of two same-named apps gets the plain name and which gets the port
         // suffix would depend on iteration order and flip between scans.
-        let mut discovered: Vec<&DiscoveredApp> = discovered.iter().collect();
+        let mut discovered: Vec<&DiscoveredApp> = discovered
+            .iter()
+            .filter(|d| !manual_origins.contains(&(d.origin.host.clone(), d.origin.port)))
+            .collect();
         discovered.sort_by(|a, b| {
             a.origin
                 .port
@@ -130,15 +186,12 @@ impl Catalog {
                 .then_with(|| a.origin.host.cmp(&b.origin.host))
         });
 
-        // Pins only bind while their origin is still a candidate. A pin whose
-        // origin vanished (the app stopped) keeps its name reserved for one
-        // rebuild grace — the name is not handed to a same-title newcomer in
-        // that rebuild — and is dropped afterwards (a later claimant can take
-        // the name, which is the deliberate "app moved" recovery).
+        // Pins only bind while their origin is still a candidate and their
+        // name has not been claimed by an explicit (manual/exposed) entry.
         let candidates: HashSet<Origin> = discovered.iter().map(|d| d.origin.clone()).collect();
         let mut pinned: HashMap<String, Origin> = previous
             .iter()
-            .filter(|(_, origin)| candidates.contains(origin))
+            .filter(|(name, origin)| candidates.contains(origin) && !used.contains(*name))
             .map(|(n, o)| (n.clone(), o.clone()))
             .collect();
         // Pre-reserve pinned names so a lower-port impostor processed first
@@ -150,7 +203,7 @@ impl Catalog {
         }
         let grace: Vec<(String, Origin)> = previous
             .iter()
-            .filter(|(_, origin)| !candidates.contains(origin))
+            .filter(|(name, origin)| !candidates.contains(origin) && !used.contains(*name))
             .map(|(n, o)| (n.clone(), o.clone()))
             .collect();
         // Reserve the grace names for this rebuild only: a same-title
@@ -160,10 +213,6 @@ impl Catalog {
         }
 
         for d in discovered {
-            // A manual entry on the same origin wins; don't expose it twice.
-            if manual_origins.contains(&d.origin) {
-                continue;
-            }
             let name = match reserved_by_origin.remove(&d.origin) {
                 Some(name) => name,
                 None => unique_name(&name_base(d), d.origin.port, &mut used),
@@ -330,10 +379,7 @@ mod tests {
 
     #[test]
     fn manual_apps_shadow_same_origin() {
-        let manual = vec![AppConfig {
-            name: "custom".to_string(),
-            port: 3000,
-        }];
+        let manual = vec![AppConfig::from_port("custom", 3000)];
         let catalog = Catalog::rebuild(&manual, &[discovered("Grafana", 3000)]);
         // Only the manual entry remains.
         assert_eq!(catalog.apps().len(), 1);
@@ -343,10 +389,7 @@ mod tests {
 
     #[test]
     fn discovered_kept_when_origin_differs() {
-        let manual = vec![AppConfig {
-            name: "custom".to_string(),
-            port: 3000,
-        }];
+        let manual = vec![AppConfig::from_port("custom", 3000)];
         let catalog = Catalog::rebuild(&manual, &[discovered("Grafana", 3001)]);
         assert_eq!(catalog.apps().len(), 2);
         assert_eq!(catalog.find("grafana").unwrap().origin.port, 3001);
@@ -365,10 +408,7 @@ mod tests {
 
     #[test]
     fn discovered_name_collides_with_manual_name() {
-        let manual = vec![AppConfig {
-            name: "dashboard".to_string(),
-            port: 9999,
-        }];
+        let manual = vec![AppConfig::from_port("dashboard", 9999)];
         let catalog = Catalog::rebuild(&manual, &[discovered("Dashboard", 3000)]);
         let names: Vec<_> = catalog.apps().iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, vec!["dashboard", "dashboard-3000"]);
@@ -394,6 +434,28 @@ mod tests {
             .find(|a| a.origin.port == 3000)
             .expect("impostor entry exists");
         assert_ne!(impostor.name, "spis");
+    }
+
+    #[test]
+    fn exposed_apps_shadow_discovered_and_manual_wins() {
+        let manual = vec![AppConfig::from_port("manual", 3000)];
+        let exposed = vec![ExposedApp {
+            name: "notes".to_string(),
+            origin: Origin::https("notes.lan", 8443, true),
+            title: Some("Notes".to_string()),
+            icon: None,
+            expires_at_unix: None,
+        }];
+        let discovered = vec![discovered("Notes", 3000), discovered("Grafana", 3001)];
+        let catalog =
+            Catalog::rebuild_with_exposed(&manual, &exposed, &discovered, &HashMap::new());
+        let names: Vec<_> = catalog.apps().iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"manual"));
+        assert!(names.contains(&"notes"));
+        assert!(names.contains(&"grafana"));
+        let notes = catalog.find("notes").unwrap();
+        assert_eq!(notes.source, AppSource::Exposed);
+        assert_eq!(notes.origin.scheme, crate::discovery::model::Scheme::Https);
     }
 
     #[test]

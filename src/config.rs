@@ -182,6 +182,20 @@ config_keys! {
             Ok(())
         }
     ),
+    "discovery.http_probe" => (
+        |c: &Config| c.discovery.http_probe.to_string(),
+        |c: &mut Config, v: &str| {
+            c.discovery.http_probe = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "discovery.https_probe" => (
+        |c: &Config| c.discovery.https_probe.to_string(),
+        |c: &mut Config, v: &str| {
+            c.discovery.https_probe = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
     "watchdog.enabled" => (
         |c: &Config| c.watchdog.enabled.to_string(),
         |c: &mut Config, v: &str| {
@@ -635,7 +649,7 @@ pub struct DiscoveryConfig {
     pub min_port: u16,
     /// Probe candidates over HTTP.
     pub http_probe: bool,
-    /// Probe candidates over HTTPS (not implemented yet).
+    /// Probe candidates over HTTPS when HTTP did not identify an app.
     pub https_probe: bool,
     /// Only consider loopback/wildcard binds.
     pub loopback_only: bool,
@@ -668,7 +682,7 @@ impl Default for DiscoveryConfig {
             max_concurrent_probes: 16,
             min_port: 1024,
             http_probe: true,
-            https_probe: false,
+            https_probe: true,
             loopback_only: true,
             include_unattributed: true,
             exclude_ports: Vec::new(),
@@ -852,13 +866,57 @@ pub struct DeadlineConfig {
     pub date: String,
 }
 
-/// A manually configured app: `/app/{name}` proxies to `127.0.0.1:{port}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A manually configured app: `/app/{name}` proxies to a local port or URL.
+///
+/// `port` is the compact form (`http://127.0.0.1:{port}`). For reverse-proxy
+/// vhosts or HTTPS origins, set `url` (e.g. `https://wiki.lan:8443`) and leave
+/// `port` as 0; `insecure` skips certificate verification for a local
+/// certificate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
     /// URL-safe name.
     pub name: String,
-    /// Loopback port the app listens on.
+    /// Loopback port the app listens on (0 when `url` is set).
+    #[serde(default)]
     pub port: u16,
+    /// Optional origin URL (`http://host:port` or `https://host:port`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Skip TLS certificate verification for a local HTTPS origin.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub insecure: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl AppConfig {
+    /// Build an app from the compact port form.
+    pub fn from_port(name: impl Into<String>, port: u16) -> Self {
+        Self {
+            name: name.into(),
+            port,
+            url: None,
+            insecure: false,
+        }
+    }
+
+    /// Resolve this entry to a proxy origin.
+    pub fn origin(&self) -> Result<crate::discovery::model::Origin> {
+        match &self.url {
+            Some(url) => crate::discovery::model::Origin::parse_url(url, self.insecure),
+            None => {
+                if self.port == 0 {
+                    anyhow::bail!("app '{}' has neither a port nor a url", self.name);
+                }
+                Ok(crate::discovery::model::Origin::http(
+                    "127.0.0.1",
+                    self.port,
+                ))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1006,6 +1064,14 @@ fn env_override(config: &mut Config) -> Result<()> {
     override_from_env(
         &mut config.discovery.max_concurrent_probes,
         "RAEMOTE_DISCOVERY_MAX_CONCURRENT_PROBES",
+    );
+    override_from_env(
+        &mut config.discovery.http_probe,
+        "RAEMOTE_DISCOVERY_HTTP_PROBE",
+    );
+    override_from_env(
+        &mut config.discovery.https_probe,
+        "RAEMOTE_DISCOVERY_HTTPS_PROBE",
     );
     override_from_env(&mut config.watchdog.enabled, "RAEMOTE_WATCHDOG_ENABLED");
     override_from_env(
@@ -1212,8 +1278,11 @@ pub fn validate(config: &Config) -> Result<()> {
         if !names.insert(&app.name) {
             errors.push(format!("duplicate app name: {}", app.name));
         }
-        if app.port == 0 {
+        if app.url.is_none() && app.port == 0 {
             errors.push(format!("app '{}' port must be > 0", app.name));
+        }
+        if let Err(err) = app.origin() {
+            errors.push(format!("app '{}': {err}", app.name));
         }
     }
 
@@ -1276,8 +1345,8 @@ interval_ms = 1000
 max = 1000
 
 [sshd]
-# Off by default. Pairing grants SSH access to every paired device; app port
-# scopes do not restrict SSH. Set port if sshd listens on another port.
+# Off by default. SSH access is granted per paired device (`raemote pair --ssh`,
+# `raemote devices access <id> --ssh on`). Set port if sshd listens elsewhere.
 enabled = false
 port = 22
 
@@ -1289,7 +1358,7 @@ probe_timeout_ms = 400
 max_concurrent_probes = 16
 min_port = 1024
 http_probe = true
-https_probe = false
+https_probe = true
 loopback_only = true
 # Also pick up listeners owned by another user (e.g. a root-owned nginx).
 include_unattributed = true
@@ -1351,6 +1420,10 @@ disk_percent = 90
 # [[apps]]
 # name = "my_app"
 # port = 3000
+# Or a reverse-proxy vhost / HTTPS origin (`port` may be omitted):
+# name = "wiki"
+# url = "https://wiki.lan:8443"
+# insecure = true   # local/self-signed certificate
 "#
 }
 
@@ -1616,10 +1689,7 @@ mod tests {
         validate(&config).unwrap();
         let shown = redacted(&config);
         assert_eq!(shown.webhook.token, "<redacted>");
-        assert_eq!(
-            config.get_key("webhook.token").as_deref(),
-            Some("set")
-        );
+        assert_eq!(config.get_key("webhook.token").as_deref(), Some("set"));
         assert_eq!(
             config.get_key("webhook.bind").as_deref(),
             Some("127.0.0.1:7789")
@@ -1656,29 +1726,31 @@ mod tests {
     #[test]
     fn validation_rejects_duplicate_app_names() {
         let mut config = Config::default();
-        config.apps.push(AppConfig {
-            name: "a".into(),
-            port: 1000,
-        });
-        config.apps.push(AppConfig {
-            name: "a".into(),
-            port: 2000,
-        });
+        config.apps.push(AppConfig::from_port("a", 1000));
+        config.apps.push(AppConfig::from_port("a", 2000));
         assert!(validate(&config).is_err());
     }
 
     #[test]
     fn validation_accepts_config_with_apps() {
         let mut config = Config::default();
+        config.apps.push(AppConfig::from_port("web", 3000));
+        config.apps.push(AppConfig::from_port("api", 8080));
+        validate(&config).unwrap();
+    }
+
+    #[test]
+    fn validation_accepts_url_apps_and_rejects_paths() {
+        let mut config = Config::default();
         config.apps.push(AppConfig {
-            name: "web".into(),
-            port: 3000,
-        });
-        config.apps.push(AppConfig {
-            name: "api".into(),
-            port: 8080,
+            name: "wiki".into(),
+            port: 0,
+            url: Some("https://wiki.lan:8443".into()),
+            insecure: true,
         });
         validate(&config).unwrap();
+        config.apps[0].url = Some("https://wiki.lan:8443/path".into());
+        assert!(validate(&config).is_err());
     }
 
     #[test]
@@ -1744,7 +1816,7 @@ mod tests {
         assert_eq!(config.discovery.max_concurrent_probes, 16);
         assert_eq!(config.discovery.min_port, 1024);
         assert!(config.discovery.loopback_only);
-        assert!(!config.discovery.https_probe);
+        assert!(config.discovery.https_probe);
         assert!(config.discovery.exclude_ports.is_empty());
     }
 
@@ -1808,7 +1880,11 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         let config = Config::default();
         for entry in CONFIG_KEYS {
-            assert!(seen.insert(entry.name), "duplicate config key {}", entry.name);
+            assert!(
+                seen.insert(entry.name),
+                "duplicate config key {}",
+                entry.name
+            );
             assert!(
                 config.get_key(entry.name).is_some(),
                 "listed key {} is not gettable",
@@ -1849,23 +1925,26 @@ mod tests {
             Some("v2")
         );
 
-        config.set_key("push.relay_url", "https://push.example.com").unwrap();
+        config
+            .set_key("push.relay_url", "https://push.example.com")
+            .unwrap();
         assert_eq!(
             config.get_key("push.relay_url").as_deref(),
             Some("https://push.example.com")
         );
-        config.set_key("push.server_token", "super-secret-token").unwrap();
-        assert_eq!(
-            config.get_key("push.server_token").as_deref(),
-            Some("set")
-        );
+        config
+            .set_key("push.server_token", "super-secret-token")
+            .unwrap();
+        assert_eq!(config.get_key("push.server_token").as_deref(), Some("set"));
         config.set_key("push.server_token", "").unwrap();
         assert_eq!(
             config.get_key("push.server_token").as_deref(),
             Some("unset")
         );
 
-        config.set_key("network.proxy", "http://127.0.0.1:10808").unwrap();
+        config
+            .set_key("network.proxy", "http://127.0.0.1:10808")
+            .unwrap();
         assert_eq!(
             config.get_key("network.proxy").as_deref(),
             Some("http://127.0.0.1:10808")
