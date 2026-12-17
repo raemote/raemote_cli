@@ -87,9 +87,15 @@ impl IpcHandler for DaemonState {
                     .read()
                     .expect("catalog poisoned")
                     .discovered_count();
-                let (server_name, sshd_enabled, sshd_port) = {
+                let (server_name, sshd_enabled, sshd_port, webhook_enabled, webhook_bind) = {
                     let cfg = self.config.read().expect("config poisoned");
-                    (config::server_name(&cfg), cfg.sshd.enabled, cfg.sshd.port)
+                    (
+                        config::server_name(&cfg),
+                        cfg.sshd.enabled,
+                        cfg.sshd.port,
+                        cfg.webhook.enabled,
+                        cfg.webhook.bind.clone(),
+                    )
                 };
                 let push_status = self.push.status();
                 Response::Status(Box::new(StatusResponse {
@@ -142,6 +148,8 @@ impl IpcHandler for DaemonState {
                     push_server_id: push_status.server_id,
                     push_entitlement: push_status.entitlement,
                     push_entitlement_error: push_status.entitlement_error,
+                    webhook_enabled,
+                    webhook_bind,
                 }))
             }
             Request::GetToken => match self.auth.current_token_info() {
@@ -255,6 +263,36 @@ impl IpcHandler for DaemonState {
                 },
                 Err(err) => Response::Error(err.to_string()),
             },
+            Request::NotifyAll {
+                title,
+                content,
+                target,
+                ttl_secs,
+                collapse,
+                private,
+                dry_run,
+            } => {
+                let outcome = self
+                    .push
+                    .notify_all(
+                        &self.auth,
+                        crate::push::NotifyAllRequest {
+                            title,
+                            content,
+                            target,
+                            ttl_secs,
+                            collapse,
+                            private,
+                            dry_run,
+                        },
+                    )
+                    .await;
+                if outcome.results.is_empty() {
+                    Response::Error("no authorized device has a push registration".into())
+                } else {
+                    Response::NotifyAll(outcome)
+                }
+            }
             Request::PushStatus => Response::PushStatus(self.push.status()),
             Request::Reload => match config::reload(&self.config_path) {
                 Ok(new_cfg) => {
@@ -587,6 +625,46 @@ pub async fn run() -> Result<()> {
             .await;
     });
 
+    let webhook_handle = {
+        let cfg = config.read().expect("config poisoned");
+        if cfg.webhook.enabled {
+            match cfg.webhook.bind.parse::<std::net::SocketAddr>() {
+                Ok(bind) => {
+                    let webhook_config = config.clone();
+                    let webhook_auth = auth.clone();
+                    let webhook_push = push.clone();
+                    let webhook_shutdown = shutdown.clone();
+                    Some(tokio::spawn(async move {
+                        if let Err(err) = crate::webhook::serve(
+                            bind,
+                            webhook_config,
+                            webhook_auth,
+                            webhook_push,
+                            webhook_shutdown,
+                        )
+                        .await
+                        {
+                            tracing::error!("webhook listener failed: {err:#}");
+                        }
+                    }))
+                }
+                Err(err) => {
+                    tracing::error!("invalid webhook.bind in config: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+
+    let alerts_handle = tokio::spawn(crate::alerts::run_until_shutdown(
+        config.clone(),
+        auth.clone(),
+        push.clone(),
+        shutdown.clone(),
+    ));
+
     // Endpoint self-healing: when iroh's relay task wedges (or the relay has
     // been unreachable for a long time), bind a fresh endpoint with the same
     // key, swap the router onto it, and retire the old one. Identity, token,
@@ -719,6 +797,10 @@ pub async fn run() -> Result<()> {
     discovery_handle.abort();
     watchdog_handle.abort();
     push_refresh_handle.abort();
+    if let Some(handle) = webhook_handle {
+        handle.abort();
+    }
+    alerts_handle.abort();
     heal_handle.abort();
     let _ = std::fs::remove_file(&socket_cleanup);
     ipc::remove_daemon_json(&daemon_json);

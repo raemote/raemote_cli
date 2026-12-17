@@ -44,6 +44,7 @@
 
 #![warn(missing_docs)]
 
+pub mod alerts;
 pub mod auth;
 pub mod bind;
 pub mod catalog;
@@ -67,3 +68,4 @@ pub mod ssh;
 pub mod ssh_client;
 pub mod update;
 pub mod watchdog;
+pub mod webhook;

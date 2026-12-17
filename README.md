@@ -281,7 +281,76 @@ raemote notify "<phone-node-id|name>" --title "Preview" --content "Open the app"
 `--dry-run` validates and encrypts without contacting the relay. `--id`
 reuses a message id after a failed attempt. `--private` hides the preview on
 the lock screen. `--ttl` and `--collapse` tune APNs delivery; `--ssh --user`
-and `--app --path` choose the tap destination.
+and `--app --path` choose the tap destination. `--all` fans a notification out
+to every authorized, push-registered device (each device consumes one quota
+unit).
+
+### Scripted notifications and built-in alerts
+
+Enable the daemon-local webhook (loopback only by default; `--lan` explicitly
+binds `0.0.0.0:7789`):
+
+```sh
+raemote webhook enable                 # generates a 256-bit bearer token
+raemote webhook status                 # URL, bind, listener state; never prints token
+raemote webhook token                  # print the token only on request
+curl -H "Authorization: Bearer $(raemote webhook token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Backup done","content":"Nightly backup finished"}' \
+  http://127.0.0.1:7789/v1/notify
+```
+
+The body is `{title, content, private?, collapse?, device?, app?, path?, ssh?,
+user?, ttl_secs?}`; omit `device` to fan out to all push-registered devices.
+Requests without a valid bearer token get `401`; invalid bodies get `400`; no
+push devices gives `409`; all-device delivery failure gives `502`. The listener
+has a 15-second read timeout, a 16 KiB body limit, and a 30-requests/minute
+rate limit. Run it behind loopback or a private network: the bearer
+token travels in plaintext HTTP on a LAN unless you put it behind TLS.
+
+Home Assistant (`rest_command` + automation):
+
+```yaml
+rest_command:
+  raemote_notify:
+    url: http://127.0.0.1:7789/v1/notify
+    method: POST
+    headers:
+      Authorization: !secret raemote_webhook_token
+      Content-Type: application/json
+    payload: '{"title":"{{ title }}","content":"{{ message }}"}'
+
+automation:
+  - alias: Backup done → phone
+    trigger:
+      - platform: state
+        entity_id: sensor.backup_status
+        to: success
+    action:
+      - service: rest_command.raemote_notify
+        data:
+          title: Backup finished
+          message: Nightly backup completed
+```
+
+For a systemd timer, call the same curl from `ExecStart` (or use
+`raemote notify --all` for no HTTP surface).
+
+Built-in daemon alerts (`~/.raemote/alerts-state.json` deduplicates them):
+
+```sh
+raemote alerts deadline add "Backup" --date 2027-01-01
+raemote alerts deadline list
+raemote alerts deadline remove "Backup"
+raemote alerts status                 # configured thresholds + last state
+```
+
+Alerts fire when push is enabled: a new Raemote release is announced once per
+version; disk usage at or above `alerts.disk_percent` (default 90%, checked on
+`alerts.disk_path` or the raemote data directory) alerts once per crossing/day
+and resets 5% below the threshold; deadlines remind 7 days before, on the day,
+and once when overdue. Disable the background checks with
+`raemote config set alerts.enabled false`.
 
 `raemote status` shows the cached plan (`free` or `pro`), its daily push limit,
 and the last refresh error. The relay enforces quota on every request; the
@@ -312,6 +381,10 @@ raemote devices revoke <node-id>      # cut a device off
 raemote devices access <node-id> --ports 3000,8080   # restrict to these apps
 raemote devices access <node-id> --all               # restore full access
 raemote notify <device> --title "Hello" --content "world"  # iOS push (opt-in)
+raemote notify --all --title "Hello" --content "world"     # every push device
+raemote webhook enable | disable | status | token          # scripted push intake
+raemote alerts deadline add <name> --date YYYY-MM-DD       # built-in reminders
+raemote alerts deadline list | remove <name> | status
 raemote config set name "Living Room Mac mini"
 raemote doctor                        # health check — start here when something's off
 raemote logs -n 50                    # recent activity (--follow to stream)
@@ -340,6 +413,12 @@ raemote stop | start | restart
   `RAEMOTE_BIND_TOKEN`, then `raemote pair`. That link is a secret — anyone
   holding it can pair. Use `raemote pair --ttl <secs>` to mint a long-lived
   link without editing config.
+- **Webhook and alerts**: `raemote webhook enable` stores a bearer token in
+  `config.toml` (0600, redacted from `config show`/`config get`) and starts the
+  local listener after a daemon restart. `raemote webhook token` is the only
+  command that prints it. Built-in alerts run inside the daemon every 15
+  minutes when push is enabled; deadline dates are validated when added, and
+  corrupt alert state resets safely instead of repeating every check.
 - **Relay security**: the server requires iroh relay protocol v3 by default. A
   custom `network.relay_url` must run iroh-relay 1.6.0+ with `relay_urls`
   configured. For an older private relay only, set

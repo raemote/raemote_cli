@@ -77,7 +77,11 @@ enum Commands {
     /// Send a push notification to a paired device (iOS in v1)
     Notify {
         /// Phone node id, unique prefix, or display name
-        device_id: String,
+        #[arg(required_unless_present = "all")]
+        device_id: Option<String>,
+        /// Send to every authorized device with a push registration
+        #[arg(long, conflicts_with = "device_id")]
+        all: bool,
         /// Notification title
         #[arg(long)]
         title: String,
@@ -119,6 +123,16 @@ enum Commands {
     Servers {
         #[command(subcommand)]
         command: ServersCommands,
+    },
+    /// Local HTTP webhook for scripted notifications
+    Webhook {
+        #[command(subcommand)]
+        command: WebhookCommands,
+    },
+    /// Built-in alerts pushed to paired phones (disk, deadlines, updates)
+    Alerts {
+        #[command(subcommand)]
+        command: AlertsCommands,
     },
     /// Manage paired devices
     #[command(alias = "authorized")]
@@ -194,6 +208,67 @@ enum Commands {
         /// Update a non-default install directory without asking first
         #[arg(long)]
         no_confirm: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WebhookCommands {
+    /// Enable the webhook listener and generate a token if needed
+    Enable {
+        /// Listen on all interfaces instead of loopback only
+        #[arg(long, conflicts_with = "bind")]
+        lan: bool,
+        /// Explicit listen address (IP:port)
+        #[arg(long, value_name = "ADDR")]
+        bind: Option<String>,
+    },
+    /// Disable the webhook listener
+    Disable,
+    /// Show webhook configuration and listener status
+    Status {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the bearer token (keep it out of logs and shell history)
+    Token,
+}
+
+#[derive(Subcommand)]
+enum AlertsCommands {
+    /// Manage deadline alerts
+    Deadline {
+        #[command(subcommand)]
+        command: DeadlineCommands,
+    },
+    /// Show alert settings and announced state
+    Status {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeadlineCommands {
+    /// Add or replace a named deadline (YYYY-MM-DD, UTC)
+    Add {
+        /// Deadline name (unique)
+        name: String,
+        /// Due date
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: String,
+    },
+    /// List deadline alerts
+    List {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a deadline by name
+    Remove {
+        /// Deadline name
+        name: String,
     },
 }
 
@@ -407,6 +482,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Ssh { target, proxy } => raemote::ssh_client::run(&target, proxy).await,
         Commands::Notify {
             device_id,
+            all,
             title,
             content,
             app,
@@ -421,11 +497,27 @@ async fn run(cli: Cli) -> Result<()> {
             json,
         } => {
             cmd_notify(
-                device_id, title, content, app, path, ssh, user, ttl, collapse, private, dry_run,
-                id, json,
+                device_id, all, title, content, app, path, ssh, user, ttl, collapse, private,
+                dry_run, id, json,
             )
             .await
         }
+        Commands::Webhook { command } => match command {
+            WebhookCommands::Enable { lan, bind } => cmd_webhook_enable(lan, bind).await,
+            WebhookCommands::Disable => cmd_webhook_disable().await,
+            WebhookCommands::Status { json } => cmd_webhook_status(json).await,
+            WebhookCommands::Token => cmd_webhook_token(),
+        },
+        Commands::Alerts { command } => match command {
+            AlertsCommands::Deadline { command } => match command {
+                DeadlineCommands::Add { name, date } => cmd_alerts_deadline_add(&name, &date).await,
+                DeadlineCommands::List { json } => cmd_alerts_deadline_list(json),
+                DeadlineCommands::Remove { name } => {
+                    cmd_alerts_deadline_remove(&name).await
+                }
+            },
+            AlertsCommands::Status { json } => cmd_alerts_status(json),
+        },
         Commands::Servers { command } => match command {
             ServersCommands::List { json } => cmd_servers_list(json),
             ServersCommands::Rename { target, nickname } => cmd_servers_rename(&target, &nickname),
@@ -817,6 +909,11 @@ async fn cmd_status(json: bool) -> Result<()> {
                 println!("sshd       : enabled (127.0.0.1:{})", s.sshd_port);
             } else {
                 println!("sshd       : disabled");
+            }
+            if s.webhook_enabled {
+                println!("webhook    : enabled on {}", s.webhook_bind);
+            } else {
+                println!("webhook    : disabled");
             }
             if s.push_enabled {
                 println!(
@@ -1230,7 +1327,8 @@ async fn cmd_devices_access(
 
 #[allow(clippy::too_many_arguments)]
 async fn cmd_notify(
-    device_id: String,
+    device_id: Option<String>,
+    all: bool,
     title: String,
     content: String,
     app: Option<String>,
@@ -1258,6 +1356,54 @@ async fn cmd_notify(
     } else {
         None
     };
+    if all {
+        let request = Request::NotifyAll {
+            title,
+            content,
+            target,
+            ttl_secs: ttl,
+            collapse,
+            private,
+            dry_run,
+        };
+        return match ipc_request(request).await? {
+            Response::NotifyAll(outcome) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    return Ok(());
+                }
+                for result in &outcome.results {
+                    if result.ok {
+                        println!(
+                            "sent {} to {} ({}){}",
+                            result.id.as_deref().unwrap_or("?"),
+                            result.name,
+                            result.device,
+                            result
+                                .remaining
+                                .map(|r| format!(", {r} left today"))
+                                .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "failed {} ({}): {}",
+                            result.name,
+                            result.device,
+                            result.error.as_deref().unwrap_or("unknown error")
+                        );
+                    }
+                }
+                println!(
+                    "{} delivered, {} failed",
+                    outcome.delivered, outcome.failed
+                );
+                Ok(())
+            }
+            Response::Error(message) => Err(anyhow::anyhow!("{message}")),
+            resp => Err(anyhow::anyhow!("unexpected response: {resp:?}")),
+        };
+    }
+    let device_id = device_id.unwrap_or_default();
     let request = Request::Notify {
         device_id,
         title,
@@ -1299,6 +1445,268 @@ async fn cmd_notify(
         Response::Error(message) => Err(anyhow::anyhow!("{message}")),
         resp => Err(anyhow::anyhow!("unexpected response: {resp:?}")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Webhook commands
+// ---------------------------------------------------------------------------
+
+async fn cmd_webhook_enable(lan: bool, bind: Option<String>) -> Result<()> {
+    let path = config::config_path(None)?;
+    let mut cfg = config::load(&path)?;
+    let generated = cfg.webhook.token.is_empty();
+    if generated {
+        cfg.webhook.token = (0..32)
+            .map(|_| format!("{:02x}", rand::random::<u8>()))
+            .collect();
+    }
+    if lan {
+        cfg.webhook.bind = "0.0.0.0:7789".to_string();
+    } else if let Some(bind) = bind {
+        cfg.webhook.bind = bind.trim().to_string();
+    }
+    cfg.webhook.enabled = true;
+    config::validate(&cfg)?;
+    config::save(&cfg, &path)?;
+    if generated {
+        println!("generated a webhook token (view it with `raemote webhook token`)");
+    }
+    println!("webhook enabled on {}", cfg.webhook.bind);
+    if cfg
+        .webhook
+        .bind
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| !addr.ip().is_loopback())
+    {
+        println!("note: listening beyond loopback; the bearer token is the only gate");
+    }
+    if daemon_running() {
+        println!("restarting daemon to apply...");
+        cmd_restart().await?;
+    }
+    Ok(())
+}
+
+async fn cmd_webhook_disable() -> Result<()> {
+    let path = config::config_path(None)?;
+    let mut cfg = config::load(&path)?;
+    cfg.webhook.enabled = false;
+    config::validate(&cfg)?;
+    config::save(&cfg, &path)?;
+    println!("webhook disabled");
+    if daemon_running() {
+        println!("restarting daemon to apply...");
+        cmd_restart().await?;
+    }
+    Ok(())
+}
+
+fn cmd_webhook_token() -> Result<()> {
+    let path = config::config_path(None)?;
+    let cfg = config::load(&path)?;
+    if cfg.webhook.token.is_empty() {
+        return Err(anyhow::anyhow!(
+            "no webhook token set; run `raemote webhook enable` first"
+        ));
+    }
+    println!("{}", cfg.webhook.token);
+    Ok(())
+}
+
+async fn cmd_webhook_status(json: bool) -> Result<()> {
+    let path = config::config_path(None)?;
+    let cfg = config::load(&path)?;
+    let daemon = daemon_running();
+    let listening = if daemon && cfg.webhook.enabled {
+        match cfg.webhook.bind.parse::<std::net::SocketAddr>() {
+            Ok(addr) => {
+                let probe_ip = if addr.ip().is_unspecified() {
+                    if addr.is_ipv4() {
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    } else {
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                    }
+                } else {
+                    addr.ip()
+                };
+                let probe = std::net::SocketAddr::new(probe_ip, addr.port());
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tokio::net::TcpStream::connect(probe),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok())
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    let url = format!("http://{}/v1/notify", cfg.webhook.bind);
+    if json {
+        let value = serde_json::json!({
+            "enabled": cfg.webhook.enabled,
+            "bind": cfg.webhook.bind,
+            "url": url,
+            "token_set": !cfg.webhook.token.is_empty(),
+            "daemon_running": daemon,
+            "listening": listening,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    println!(
+        "webhook  : {}",
+        if cfg.webhook.enabled { "enabled" } else { "disabled" }
+    );
+    println!("bind     : {}", cfg.webhook.bind);
+    println!("url      : {url}");
+    println!(
+        "token    : {}",
+        if cfg.webhook.token.is_empty() {
+            "unset"
+        } else {
+            "set"
+        }
+    );
+    println!(
+        "listener : {}",
+        if !cfg.webhook.enabled {
+            "off"
+        } else if !daemon {
+            "daemon not running"
+        } else if listening {
+            "listening"
+        } else {
+            "not reachable (restart the daemon?)"
+        }
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Alerts commands
+// ---------------------------------------------------------------------------
+
+async fn reload_after_config_change() -> Result<()> {
+    if daemon_running()
+        && let Ok(Response::Reload(reloaded)) = ipc_request(Request::Reload).await
+        && !reloaded.restart_required.is_empty()
+    {
+        println!(
+            "note: restart required for: {}",
+            reloaded.restart_required.join(", ")
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_alerts_deadline_add(name: &str, date: &str) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(anyhow::anyhow!("deadline name must not be empty"));
+    }
+    raemote::alerts::parse_date(date.trim()).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let path = config::config_path(None)?;
+    let mut cfg = config::load(&path)?;
+    let deadline = config::DeadlineConfig {
+        name: name.to_string(),
+        date: date.trim().to_string(),
+    };
+    if let Some(existing) = cfg
+        .alerts
+        .deadlines
+        .iter_mut()
+        .find(|deadline| deadline.name == name)
+    {
+        existing.date = deadline.date.clone();
+    } else {
+        cfg.alerts.deadlines.push(deadline.clone());
+    }
+    config::validate(&cfg)?;
+    config::save(&cfg, &path)?;
+    println!("deadline {name} set for {}", deadline.date);
+    reload_after_config_change().await
+}
+
+async fn cmd_alerts_deadline_remove(name: &str) -> Result<()> {
+    let name = name.trim();
+    let path = config::config_path(None)?;
+    let mut cfg = config::load(&path)?;
+    let before = cfg.alerts.deadlines.len();
+    cfg.alerts.deadlines.retain(|deadline| deadline.name != name);
+    if cfg.alerts.deadlines.len() == before {
+        return Err(anyhow::anyhow!("no deadline named \"{name}\""));
+    }
+    config::validate(&cfg)?;
+    config::save(&cfg, &path)?;
+    println!("removed deadline {name}");
+    reload_after_config_change().await
+}
+
+fn cmd_alerts_deadline_list(json: bool) -> Result<()> {
+    let path = config::config_path(None)?;
+    let cfg = config::load(&path)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&cfg.alerts.deadlines)?);
+        return Ok(());
+    }
+    if cfg.alerts.deadlines.is_empty() {
+        println!("no deadlines configured");
+        println!("Add one with `raemote alerts deadline add Backup --date 2027-01-01`.");
+    } else {
+        for deadline in &cfg.alerts.deadlines {
+            println!("{:<24} {}", deadline.name, deadline.date);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_alerts_status(json: bool) -> Result<()> {
+    let path = config::config_path(None)?;
+    let cfg = config::load(&path)?;
+    let state = raemote::alerts::default_state_path()
+        .ok()
+        .map(|path| raemote::alerts::load_state(&path).unwrap_or_default())
+        .unwrap_or_default();
+    if json {
+        let value = serde_json::json!({
+            "enabled": cfg.alerts.enabled,
+            "disk_path": cfg.alerts.disk_path,
+            "disk_percent": cfg.alerts.disk_percent,
+            "deadlines": cfg.alerts.deadlines,
+            "state": state,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    println!(
+        "alerts   : {}",
+        if cfg.alerts.enabled { "enabled" } else { "disabled" }
+    );
+    println!(
+        "disk     : alert at {}% used on {}",
+        cfg.alerts.disk_percent,
+        cfg.alerts
+            .disk_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "the raemote data directory".to_string())
+    );
+    println!("deadlines: {}", cfg.alerts.deadlines.len());
+    for deadline in &cfg.alerts.deadlines {
+        println!("  {:<24} {}", deadline.name, deadline.date);
+    }
+    println!(
+        "state    : disk {}{}",
+        if state.disk_high { "high" } else { "ok" },
+        state
+            .update_latest_version
+            .as_deref()
+            .map(|version| format!(", latest update {version}"))
+            .unwrap_or_default()
+    );
+    Ok(())
 }
 
 /// Show the daemon log, optionally following it.

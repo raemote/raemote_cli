@@ -1562,7 +1562,7 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
 }
 
 /// Map a push-subsystem error category to its stable HTTP status/code.
-fn push_error_status_code(kind: PushErrorKind) -> (StatusCode, &'static str) {
+pub(crate) fn push_error_status_code(kind: PushErrorKind) -> (StatusCode, &'static str) {
     match kind {
         PushErrorKind::NotRegistered => (StatusCode::CONFLICT, "push_not_registered"),
         PushErrorKind::Disabled => (StatusCode::SERVICE_UNAVAILABLE, "push_disabled"),

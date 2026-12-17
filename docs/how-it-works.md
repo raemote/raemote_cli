@@ -97,6 +97,12 @@ hands it to a push relay. The relay stores encrypted APNs tokens, binds devices,
 enforces daily quotas, and forwards ciphertext to Apple; it never sees the
 notification content.
 
+You can also produce notifications without writing cron glue: `raemote webhook
+enable` runs a token-protected local HTTP intake (`POST /v1/notify`), and the
+daemon's built-in alerts announce a new release, low disk space, and configured
+deadlines. Both fan out through the same encrypted per-device path, and
+`raemote notify --all` does the same from scripts.
+
 The official iOS app uses Raemote's hosted relay and entitlement service. The
 entitlement service verifies App Store purchases and issues server-scoped relay
 credentials through invisible accounts; it never sees notification content or

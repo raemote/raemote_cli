@@ -79,6 +79,23 @@ pub enum Request {
         /// Reuse a message id after a failed attempt.
         message_id: Option<String>,
     },
+    /// Send a push notification to every authorized push-registered device.
+    NotifyAll {
+        /// Notification title.
+        title: String,
+        /// Notification body.
+        content: String,
+        /// Tap destination.
+        target: Option<crate::push::envelope::NotifyTarget>,
+        /// Time to live in seconds.
+        ttl_secs: Option<u64>,
+        /// Optional APNs collapse id.
+        collapse: Option<String>,
+        /// Hide the lock-screen preview.
+        private: bool,
+        /// Encrypt and validate only.
+        dry_run: bool,
+    },
     /// Report push configuration and registration state.
     PushStatus,
     /// Reload config from disk.
@@ -135,6 +152,8 @@ pub enum Response {
     PushStatus(crate::push::PushStatus),
     /// A notification was encrypted (and possibly sent).
     Notify(crate::push::NotifyOutcome),
+    /// Per-device results of a fan-out notification.
+    NotifyAll(crate::push::FanoutOutcome),
 }
 
 /// Daemon status, returned for [`Request::Status`].
@@ -215,6 +234,12 @@ pub struct StatusResponse {
     /// Why the last entitlement refresh failed, if it did.
     #[serde(default)]
     pub push_entitlement_error: Option<String>,
+    /// Whether the local webhook listener is enabled in config.
+    #[serde(default)]
+    pub webhook_enabled: bool,
+    /// Configured webhook listen address.
+    #[serde(default)]
+    pub webhook_bind: String,
 }
 
 /// One endpoint rebuild performed by the watchdog.

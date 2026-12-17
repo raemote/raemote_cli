@@ -175,6 +175,58 @@ pub struct NotifyRequest {
     pub message_id: Option<String>,
 }
 
+/// One notify request fanned out server-side (no device selected).
+#[derive(Debug, Clone)]
+pub struct NotifyAllRequest {
+    /// Notification title.
+    pub title: String,
+    /// Notification body.
+    pub content: String,
+    /// Tap destination.
+    pub target: Option<NotifyTarget>,
+    /// Time to live in seconds.
+    pub ttl_secs: Option<u64>,
+    /// Optional collapse id.
+    pub collapse: Option<String>,
+    /// Hide the lock-screen preview.
+    pub private: bool,
+    /// Encrypt and validate but do not contact the relay.
+    pub dry_run: bool,
+}
+
+/// Per-device result of a fan-out notification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceNotifyResult {
+    /// Phone node id.
+    pub device: String,
+    /// Display name of the device.
+    pub name: String,
+    /// Whether this device's notification succeeded.
+    pub ok: bool,
+    /// Message id on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Remaining daily quota reported by the relay, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<u64>,
+    /// Whether this was a dry run.
+    pub dry_run: bool,
+    /// Failure message on error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Result of notifying every authorized, registered device.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FanoutOutcome {
+    /// Number of notifications accepted (or validated for a dry run).
+    pub delivered: usize,
+    /// Number of devices that failed.
+    pub failed: usize,
+    /// Per-device details, in registry order.
+    pub results: Vec<DeviceNotifyResult>,
+}
+
 /// Result of an encryption/relay attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotifyOutcome {
@@ -318,16 +370,33 @@ impl PushService {
         secret: SecretKey,
         node_id: EndpointId,
     ) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::with_registry(
             config,
             catalog,
-            registry: PushRegistry::open_default()?,
+            secret,
+            node_id,
+            PushRegistry::open_default()?,
+        ))
+    }
+
+    /// Build the service with an explicit registry directory (tests).
+    pub fn with_registry(
+        config: Arc<RwLock<Config>>,
+        catalog: Arc<RwLock<Catalog>>,
+        secret: SecretKey,
+        node_id: EndpointId,
+        registry: PushRegistry,
+    ) -> Self {
+        Self {
+            config,
+            catalog,
+            registry,
             secret,
             node_id,
             last_error: Arc::new(RwLock::new(None)),
             entitlement: Arc::new(RwLock::new(None)),
             entitlement_error: Arc::new(RwLock::new(None)),
-        })
+        }
     }
 
     /// The local registry (used by status and tests).
@@ -753,6 +822,78 @@ impl PushService {
         }
     }
 
+    /// Encrypt and (unless `dry_run`) notify every authorized device that has
+    /// a local push registration. Unregistered or revoked devices are skipped.
+    pub async fn notify_all(
+        &self,
+        auth: &AuthState,
+        request: NotifyAllRequest,
+    ) -> FanoutOutcome {
+        let names: std::collections::HashMap<EndpointId, String> = auth
+            .device_infos()
+            .into_iter()
+            .map(|device| (device.node_id, device.name))
+            .collect();
+        let nodes: Vec<EndpointId> = self
+            .registry
+            .list()
+            .into_iter()
+            .map(|(node, _)| node)
+            .filter(|node| auth.is_authorized(*node))
+            .collect();
+        let mut results = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let name = names
+                .get(&node)
+                .cloned()
+                .unwrap_or_else(|| crate::auth::default_device_name(node));
+            let outcome = self
+                .notify(
+                    auth,
+                    NotifyRequest {
+                        node,
+                        title: request.title.clone(),
+                        content: request.content.clone(),
+                        target: request.target.clone(),
+                        ttl_secs: request.ttl_secs,
+                        collapse: request.collapse.clone(),
+                        private: request.private,
+                        dry_run: request.dry_run,
+                        message_id: None,
+                    },
+                )
+                .await;
+            let result = match outcome {
+                Ok(outcome) => DeviceNotifyResult {
+                    device: node.to_string(),
+                    name,
+                    ok: true,
+                    id: Some(outcome.id),
+                    remaining: outcome.remaining,
+                    dry_run: outcome.dry_run,
+                    error: None,
+                },
+                Err(err) => DeviceNotifyResult {
+                    device: node.to_string(),
+                    name,
+                    ok: false,
+                    id: None,
+                    remaining: None,
+                    dry_run: request.dry_run,
+                    error: Some(err.to_string()),
+                },
+            };
+            results.push(result);
+        }
+        let delivered = results.iter().filter(|result| result.ok).count();
+        let failed = results.len().saturating_sub(delivered);
+        FanoutOutcome {
+            delivered,
+            failed,
+            results,
+        }
+    }
+
     fn validate_target(
         &self,
         auth: &AuthState,
@@ -1113,5 +1254,184 @@ mod tests {
         let status = service.status();
         assert!(status.entitlement.is_none());
         assert!(status.entitlement_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn notify_all_filters_to_authorized_registered_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PushRegistry::new(dir.path().join("push"));
+        let auth = AuthState::load(3).unwrap();
+        let authorized = SecretKey::from_bytes(&[11; 32]).public();
+        let revoked = SecretKey::from_bytes(&[12; 32]).public();
+        let token = auth.mint_token(Duration::from_secs(60)).token_hex;
+        assert!(auth.authenticate(authorized, &token).is_allowed());
+        for (index, node) in [authorized, revoked].into_iter().enumerate() {
+            let registration = PushRegistration {
+                device_id: format!("8b0d6b1e-4a2f-4f5b-9b3e-2a5c1f7d9e1{index}"),
+                environment: PushEnvironment::Development,
+                topic: "top.raemote.connector".into(),
+                keys: vec![PushKey {
+                    key_id: format!("a1b2c3d4e5f6070{index}"),
+                    key: b64_encode(&[7u8 + index as u8; 32]),
+                    created_at: 1_760_000_000,
+                }],
+                updated_at: 1_760_000_000,
+            };
+            registry.save(node, &registration).unwrap();
+        }
+        let mut config = Config::default();
+        config.push.enabled = false;
+        let secret = SecretKey::from_bytes(&[13; 32]);
+        let service = PushService::with_registry(
+            Arc::new(RwLock::new(config)),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret.clone(),
+            secret.public(),
+            registry,
+        );
+        let outcome = service
+            .notify_all(
+                &auth,
+                NotifyAllRequest {
+                    title: "Backup".into(),
+                    content: "Done".into(),
+                    target: None,
+                    ttl_secs: None,
+                    collapse: None,
+                    private: false,
+                    dry_run: true,
+                },
+            )
+            .await;
+        assert_eq!(outcome.delivered, 1);
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.results.len(), 1);
+        assert_eq!(outcome.results[0].device, authorized.to_string());
+        assert!(outcome.results[0].ok);
+        assert!(outcome.results[0].dry_run);
+        assert!(outcome.results[0].id.is_some());
+    }
+
+    #[tokio::test]
+    async fn notify_all_posts_two_encrypted_pushes_and_reports_partial_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PushRegistry::new(dir.path().join("push"));
+        let auth = AuthState::load(3).unwrap();
+        let node_a = SecretKey::from_bytes(&[21; 32]).public();
+        let node_b = SecretKey::from_bytes(&[22; 32]).public();
+        let token = auth.mint_token(Duration::from_secs(60)).token_hex;
+        assert!(auth.authenticate(node_a, &token).is_allowed());
+        assert!(auth.authenticate(node_b, &token).is_allowed());
+        for (index, node) in [node_a, node_b].into_iter().enumerate() {
+            let registration = PushRegistration {
+                device_id: format!("8b0d6b1e-4a2f-4f5b-9b3e-2a5c1f7d9e2{index}"),
+                environment: PushEnvironment::Development,
+                topic: "top.raemote.connector".into(),
+                keys: vec![PushKey {
+                    key_id: format!("a1b2c3d4e5f6071{index}"),
+                    key: b64_encode(&[9u8 + index as u8; 32]),
+                    created_at: 1_760_000_000,
+                }],
+                updated_at: 1_760_000_000,
+            };
+            registry.save(node, &registration).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (body_start, body_len) = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                        let len = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + len {
+                            break (pos + 4, len);
+                        }
+                    }
+                };
+                let body = &buf[body_start..body_start + body_len];
+                let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let id = value["id"].as_str().unwrap().to_string();
+                assert_eq!(value["v"], 1);
+                assert!(value["ct"].is_string());
+                assert!(value["device_id"].is_string());
+                bodies.push(value);
+                let (status, response) = if index == 0 {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "id": id,
+                            "apns_id": "mock-apns-id",
+                            "remaining": 49
+                        }),
+                    )
+                } else {
+                    (
+                        "502 Bad Gateway",
+                        serde_json::json!({"error":"push_failed","message":"mock failure"}),
+                    )
+                };
+                let body = response.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+
+        let mut config = Config::default();
+        config.push.enabled = true;
+        config.push.relay_url = format!("http://{addr}");
+        config.push.server_token = "local-dev-server-token".into();
+        config.push.server_id = "22222222-2222-4222-8222-222222222222".into();
+        config.push.allow_insecure_loopback = true;
+        let secret = SecretKey::from_bytes(&[23; 32]);
+        let service = PushService::with_registry(
+            Arc::new(RwLock::new(config)),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret.clone(),
+            secret.public(),
+            registry,
+        );
+        let outcome = service
+            .notify_all(
+                &auth,
+                NotifyAllRequest {
+                    title: "Backup".into(),
+                    content: "Done".into(),
+                    target: None,
+                    ttl_secs: None,
+                    collapse: None,
+                    private: false,
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert_eq!(outcome.delivered, 1);
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.results.len(), 2);
+        let ok = outcome.results.iter().find(|result| result.ok).unwrap();
+        assert_eq!(ok.remaining, Some(49));
+        let failed = outcome.results.iter().find(|result| !result.ok).unwrap();
+        assert!(failed.error.as_deref().unwrap().contains("mock failure"));
+        let bodies = relay.await.unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_ne!(bodies[0]["device_id"], bodies[1]["device_id"]);
+        assert_ne!(bodies[0]["ct"], bodies[1]["ct"]);
     }
 }

@@ -258,6 +258,47 @@ config_keys! {
             c.push.allow_insecure_loopback = v.parse().context("invalid value")?;
             Ok(())
         }
+    ),    "webhook.enabled" => (
+        |c: &Config| c.webhook.enabled.to_string(),
+        |c: &mut Config, v: &str| {
+            c.webhook.enabled = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "webhook.bind" => (
+        |c: &Config| c.webhook.bind.clone(),
+        |c: &mut Config, v: &str| {
+            c.webhook.bind = v.trim().to_string();
+            Ok(())
+        }
+    ),
+    "webhook.token" => (
+        |c: &Config| secret_state(&c.webhook.token).to_string(),
+        |c: &mut Config, v: &str| {
+            c.webhook.token = v.trim().to_string();
+            Ok(())
+        }
+    ),
+    "alerts.enabled" => (
+        |c: &Config| c.alerts.enabled.to_string(),
+        |c: &mut Config, v: &str| {
+            c.alerts.enabled = v.parse().context("invalid value")?;
+            Ok(())
+        }
+    ),
+    "alerts.disk_path" => (
+        |c: &Config| c.alerts.disk_path.clone().unwrap_or_default().display().to_string(),
+        |c: &mut Config, v: &str| {
+            c.alerts.disk_path = (!v.trim().is_empty()).then(|| PathBuf::from(v.trim()));
+            Ok(())
+        }
+    ),
+    "alerts.disk_percent" => (
+        |c: &Config| c.alerts.disk_percent.to_string(),
+        |c: &mut Config, v: &str| {
+            c.alerts.disk_percent = v.parse().context("invalid value")?;
+            Ok(())
+        }
     ),
 }
 
@@ -294,6 +335,12 @@ impl Config {
         }
         if self.bind.max_concurrent_connections != next.bind.max_concurrent_connections {
             fields.push("bind.max_concurrent_connections");
+        }
+        if self.webhook.enabled != next.webhook.enabled {
+            fields.push("webhook.enabled");
+        }
+        if self.webhook.bind != next.webhook.bind {
+            fields.push("webhook.bind");
         }
         fields
     }
@@ -333,6 +380,12 @@ pub struct Config {
     /// Push notifications (raemote notify → relay → APNs).
     #[serde(default)]
     pub push: PushConfig,
+    /// Local HTTP webhook for scripted notifications.
+    #[serde(default)]
+    pub webhook: WebhookConfig,
+    /// Built-in alerts pushed to paired phones.
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     /// Manually configured apps.
     #[serde(default)]
     pub apps: Vec<AppConfig>,
@@ -538,10 +591,10 @@ impl Default for RateLimitConfig {
 
 /// sshd-over-iroh forwarding settings.
 ///
-/// SSH is opt-in: a paired device gets access only when `enabled` is true.
-/// Authorization is all-or-nothing — per-device app port scopes do not apply
-/// to SSH (see `docs/threat-model.md`). These keys describe the *server-side*
-/// sshd; the client side is the `raemote ssh` command / iOS SSH Shell.
+/// SSH is opt-in: it requires `enabled` and a per-device SSH grant (set on a
+/// pairing link or via `raemote devices access`). App port scopes do not
+/// restrict SSH (see `docs/threat-model.md`). These keys describe the
+/// *server-side* sshd; the client side is `raemote ssh` / the iOS SSH Shell.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshdConfig {
     /// Whether paired devices may open an SSH session.
@@ -726,6 +779,79 @@ fn default_max_cooldown_secs() -> u64 {
     1800
 }
 
+/// Local HTTP webhook settings.
+///
+/// The listener is off by default and binds loopback only. `token` is a shared
+/// bearer secret; it must be at least 32 non-whitespace characters and is
+/// redacted from `config show`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookConfig {
+    /// Whether the local webhook listener is enabled (restart required).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Listen address (`host:port`). Defaults to loopback.
+    #[serde(default = "default_webhook_bind")]
+    pub bind: String,
+    /// Bearer token required on every webhook request. Secret.
+    #[serde(default)]
+    pub token: String,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_webhook_bind(),
+            token: String::new(),
+        }
+    }
+}
+
+fn default_webhook_bind() -> String {
+    "127.0.0.1:7789".to_string()
+}
+
+/// Built-in alert settings (pushed through the push subsystem).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertsConfig {
+    /// Whether built-in alerts run.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Filesystem path to watch for low disk space; defaults to the data dir.
+    #[serde(default)]
+    pub disk_path: Option<PathBuf>,
+    /// Used-space percentage that triggers the disk alert.
+    #[serde(default = "default_disk_percent")]
+    pub disk_percent: u8,
+    /// Named deadlines that produce ahead-of-time and overdue alerts.
+    #[serde(default)]
+    pub deadlines: Vec<DeadlineConfig>,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            disk_path: None,
+            disk_percent: default_disk_percent(),
+            deadlines: Vec::new(),
+        }
+    }
+}
+
+fn default_disk_percent() -> u8 {
+    90
+}
+
+/// One named deadline alert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadlineConfig {
+    /// Display name, unique among deadlines.
+    pub name: String,
+    /// Due date as `YYYY-MM-DD` (UTC).
+    pub date: String,
+}
+
 /// A manually configured app: `/app/{name}` proxies to `127.0.0.1:{port}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -761,6 +887,11 @@ pub fn ensure_config_dir() -> Result<PathBuf> {
 
 /// Serialize `config` to `path` atomically (temp file + rename, mode `0600`).
 pub fn save(config: &Config, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+        crate::identity::restrict(parent, 0o700);
+    }
     let content = toml::to_string_pretty(config).context("failed to serialize config")?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, &content).with_context(|| format!("failed to write {}", tmp.display()))?;
@@ -911,6 +1042,21 @@ fn env_override(config: &mut Config) -> Result<()> {
         &mut config.push.allow_insecure_loopback,
         "RAEMOTE_PUSH_ALLOW_INSECURE_LOOPBACK",
     );
+    override_from_env(&mut config.webhook.enabled, "RAEMOTE_WEBHOOK_ENABLED");
+    if let Ok(value) = std::env::var("RAEMOTE_WEBHOOK_BIND") {
+        config.webhook.bind = value;
+    }
+    if let Ok(value) = std::env::var("RAEMOTE_WEBHOOK_TOKEN") {
+        config.webhook.token = value;
+    }
+    override_from_env(&mut config.alerts.enabled, "RAEMOTE_ALERTS_ENABLED");
+    if let Ok(value) = std::env::var("RAEMOTE_ALERTS_DISK_PATH") {
+        config.alerts.disk_path = (!value.trim().is_empty()).then(|| PathBuf::from(value));
+    }
+    override_from_env(
+        &mut config.alerts.disk_percent,
+        "RAEMOTE_ALERTS_DISK_PERCENT",
+    );
     // RUST_LOG is handled by tracing-subscriber EnvFilter, not stored in config.
     Ok(())
 }
@@ -1023,6 +1169,41 @@ pub fn validate(config: &Config) -> Result<()> {
                 "push.server_token must be at least 16 characters (short tokens are allowed only with push.allow_insecure_loopback)"
                     .into(),
             );
+        }
+    }
+
+    if !config.webhook.token.is_empty() {
+        if config
+            .webhook
+            .token
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            errors.push("webhook.token must not contain whitespace or control characters".into());
+        }
+        if config.webhook.token.len() < 32 {
+            errors.push("webhook.token must be at least 32 characters".into());
+        }
+    }
+    if config.webhook.bind.parse::<std::net::SocketAddr>().is_err() {
+        errors.push("webhook.bind must be an IP:port address".into());
+    }
+    if config.webhook.enabled && config.webhook.token.is_empty() {
+        errors.push("webhook.token is required when webhook.enabled is true".into());
+    }
+    if config.alerts.disk_percent == 0 || config.alerts.disk_percent > 100 {
+        errors.push("alerts.disk_percent must be between 1 and 100".into());
+    }
+    let mut deadline_names = std::collections::HashSet::new();
+    for deadline in &config.alerts.deadlines {
+        if deadline.name.trim().is_empty() || deadline.name.len() > 64 {
+            errors.push("alerts deadline name must be 1-64 characters".into());
+        }
+        if !deadline_names.insert(deadline.name.as_str()) {
+            errors.push(format!("duplicate deadline name: {}", deadline.name));
+        }
+        if let Err(err) = crate::alerts::parse_date(&deadline.date) {
+            errors.push(format!("deadline '{}': {err}", deadline.name));
         }
     }
 
@@ -1146,6 +1327,27 @@ server_id = ""
 request_timeout_secs = 10
 allow_insecure_loopback = false
 
+[webhook]
+# Local HTTP endpoint for scripted notifications (POST /v1/notify with
+# `Authorization: Bearer <token>`). Loopback only by default; prefer the
+# webhook bridge over port-forwarding. `token` is a secret (`config show`
+# redacts it); use `raemote webhook enable` to generate one.
+enabled = false
+bind = "127.0.0.1:7789"
+token = ""
+
+[alerts]
+# Built-in alerts pushed to paired phones (requires push.enabled + a paired
+# phone with push registered). Deadlines are added with
+# `raemote alerts deadline add <name> --date YYYY-MM-DD`.
+enabled = true
+disk_percent = 90
+# disk_path = "/"
+
+# [[alerts.deadlines]]
+# name = "Backup"
+# date = "2027-01-01"
+
 # [[apps]]
 # name = "my_app"
 # port = 3000
@@ -1160,6 +1362,9 @@ pub fn redacted(config: &Config) -> Config {
     let mut copy = config.clone();
     if !copy.push.server_token.is_empty() {
         copy.push.server_token = "<redacted>".to_string();
+    }
+    if !copy.webhook.token.is_empty() {
+        copy.webhook.token = "<redacted>".to_string();
     }
     copy
 }
@@ -1394,6 +1599,58 @@ mod tests {
         let mut config = Config::default();
         config.bind.token_ttl_secs = 0;
         assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn webhook_and_alerts_config_validate_and_redact() {
+        let mut config = Config::default();
+        config.webhook.enabled = true;
+        config.webhook.bind = "127.0.0.1:7789".into();
+        config.webhook.token = "short".into();
+        assert!(validate(&config).is_err());
+        config.webhook.token = "0123456789abcdef0123456789abcdef".into();
+        config.alerts.deadlines.push(DeadlineConfig {
+            name: "Backup".into(),
+            date: "2027-01-01".into(),
+        });
+        validate(&config).unwrap();
+        let shown = redacted(&config);
+        assert_eq!(shown.webhook.token, "<redacted>");
+        assert_eq!(
+            config.get_key("webhook.token").as_deref(),
+            Some("set")
+        );
+        assert_eq!(
+            config.get_key("webhook.bind").as_deref(),
+            Some("127.0.0.1:7789")
+        );
+        assert_eq!(config.get_key("alerts.disk_percent").as_deref(), Some("90"));
+        config.alerts.deadlines.push(DeadlineConfig {
+            name: "Bad".into(),
+            date: "2023-02-29".into(),
+        });
+        assert!(validate(&config).is_err());
+        config.alerts.deadlines.pop();
+        config.alerts.deadlines.push(DeadlineConfig {
+            name: "Backup".into(),
+            date: "2027-02-01".into(),
+        });
+        assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn webhook_restart_required_fields() {
+        let a = Config::default();
+        let mut b = a.clone();
+        b.webhook.enabled = true;
+        b.webhook.bind = "0.0.0.0:7789".into();
+        let fields = a.restart_required_fields(&b);
+        assert!(fields.contains(&"webhook.enabled"));
+        assert!(fields.contains(&"webhook.bind"));
+        b.webhook.enabled = a.webhook.enabled;
+        b.webhook.bind = a.webhook.bind.clone();
+        b.webhook.token = "0123456789abcdef0123456789abcdef".into();
+        assert!(a.restart_required_fields(&b).is_empty());
     }
 
     #[test]
