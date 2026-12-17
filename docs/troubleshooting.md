@@ -193,8 +193,9 @@ target and encrypts locally without contacting the relay; remove `--dry-run` to
 send.
 4. If the relay is unreachable, check that it serves HTTPS (plain HTTP is only
 accepted for exact loopback hosts) and that the server can reach it. A
-self-hosted relay needs its own APNs key and `APNsEnvironment` matching the
-app's build (sandbox for development, production for Release/TestFlight).
+self-hosted relay needs its own APNs key and `APNsEnvironment` covering the
+app's build: Debug sends development tokens, TestFlight/Release builds send
+production tokens (use `both` for a shared sandbox relay).
 
 Quota exhaustion is reported by the relay on every push; the next reset is
 midnight UTC. Pro status comes from the relay's plan snapshot, refreshed by
