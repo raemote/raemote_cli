@@ -220,10 +220,13 @@ raemote reload
 
 The app's relay and entitlement URLs are build-time settings
 (`RAEMOTE_PUSH_RELAY_URL`, `RAEMOTE_ENTITLEMENT_URL` in `Shared.xcconfig`):
-Debug builds point at the sandbox pair, Release builds at production. A
-self-hosted iOS build overrides them in `Local.xcconfig`. `raemote_cli` itself
-never hard-codes a hosted URL — `raemoted` uses whatever credential/relay URL
-the app installs over iroh or you configure manually.
+Debug builds point at the sandbox pair, Release builds (TestFlight, App Review,
+App Store) at production. Production entitlement accepts both Production and
+Sandbox StoreKit transactions, so TestFlight and App Review purchases work
+against the production services. A self-hosted iOS build overrides them in
+`Local.xcconfig`. `raemote_cli` itself never hard-codes a hosted URL —
+`raemoted` uses whatever credential/relay URL the app installs over iroh or you
+configure manually.
 
 Send a notification:
 
