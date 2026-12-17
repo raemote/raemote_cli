@@ -1,16 +1,17 @@
 # How Raemote works
 
-A short explanation of what happens when you install Raemote, pair a phone, and
-open an app.
+A short explanation of what happens when you install Raemote, pair a device,
+and open an app, an SSH session, or a notification target.
 
 ## Two pieces
 
 - **The server** (`raemoted`) runs on your computer. It finds the web apps
   already listening on localhost and keeps a private connection ready.
-- **The client** — the iOS app or `raemote connect` — lists those apps and
-  opens them.
+- **The client** — the iOS app, `raemote connect`, or `raemote ssh` — lists those
+  apps and opens them (or carries a terminal) over that connection.
 
-No account or cloud service sits in the middle.
+No account or cloud service sits in the middle. The optional push and Pro
+services are described below.
 
 ## Pairing
 
@@ -22,11 +23,14 @@ pairing QR code or paste its link:
 3. The server stores the client's identity in `~/.raemote/authorized_nodes`.
 
 After that, the client is recognized by identity; the token is not needed
-again. Manage trusted devices with:
+again. A pairing link can carry an app allowlist (`raemote pair --ports …`), and
+a paired device can invite another device with the same access or a narrower
+selection. Manage trusted devices with:
 
 ```sh
 raemote devices list
 raemote devices rename <node-id> "My iPhone"
+raemote devices access <node-id> --ports 8096,3000
 raemote devices revoke <node-id>
 ```
 
@@ -43,6 +47,11 @@ unavailable, a public iroh relay forwards the traffic.
 
 Either way the connection is end-to-end encrypted: a relay sees endpoints and
 timing, not contents.
+
+Three application protocols run over it: `raemote/bind/0` pairs a device;
+`raemote/0` serves the hub HTTP API and reverse-proxies apps; `raemote/ssh/0`
+carries one raw SSH stream to the host's own `sshd` when SSH forwarding is
+enabled.
 
 ## Staying connected
 
@@ -70,6 +79,25 @@ raemote apps hide 127.0.0.1:10808
 
 `raemote discover --verbose` explains why each listener was included or
 skipped.
+
+## Notifications
+
+Push is opt-in. When you turn notifications on for a server in the iOS app, the
+app creates a per-device AES-256-GCM key and registers the phone's APNs token
+through the server. To send a notification, `raemoted` encrypts the title, body,
+and tap destination with that key, signs the request with its iroh identity, and
+hands it to a push relay. The relay stores encrypted APNs tokens, binds devices,
+enforces daily quotas, and forwards ciphertext to Apple; it never sees the
+notification content.
+
+The official iOS app uses Raemote's hosted relay and entitlement service. The
+entitlement service verifies App Store purchases and issues server-scoped relay
+credentials through invisible accounts; it never sees notification content or
+APNs tokens. You can run your own push relay instead — see
+[`raemote_push_relay`](https://github.com/raemote/raemote_push_relay) — and a
+self-hosted deployment does not involve the entitlement service. Core
+tunnelling, SSH, and encryption are free; Raemote Pro raises push, device, and
+server limits.
 
 ## What Raemote does not do
 

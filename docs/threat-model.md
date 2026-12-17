@@ -9,7 +9,9 @@ model.
 - Paired device identities (`~/.raemote/authorized_nodes`)
 - Per-device app access scopes (`~/.raemote/device_scopes`)
 - Local web applications reachable through the daemon
-- Configuration (`~/.raemote/config.toml`)
+- Configuration (`~/.raemote/config.toml`), including an optional push server
+  credential
+- Optional push material: per-device notification keys and APNs tokens
 
 ## Actors
 
@@ -19,6 +21,11 @@ model.
   id.
 - **Network / relay operators** — untrusted; forward encrypted packets and see
   connection metadata.
+- **Push relay** — trusted for delivery, quotas, and encrypted APNs token
+  storage; never trusted with notification plaintext or plan changes.
+- **Entitlement service** — private control plane; trusted for Apple purchase
+  verification, accounts, plans, and server-credential issuance; never handles
+  APNs tokens or notification content.
 
 ## Protocols
 
@@ -36,6 +43,16 @@ accepted; with SSH disabled, `raemote/ssh/0` closes with `503`.
 
 SSH is not implemented by Raemote: it carries bytes to the machine's own
 `sshd`, which handles authentication and the shell.
+
+## Push requests
+
+`raemoted` authenticates each push to the relay with its server bearer token
+plus an Ed25519 signature over the method, path, timestamp, nonce, and exact
+body. The payload (title, body, tap target) is encrypted end to end with a
+per-device AES-256-GCM key; the relay receives only routing metadata and
+ciphertext. The relay stores APNs tokens encrypted at rest and binds each server
+token to one account and iroh node. Plan snapshots come only from the operator
+admin API; a server cannot declare itself Pro.
 
 ## What Raemote protects
 
@@ -58,6 +75,8 @@ SSH is not implemented by Raemote: it carries bytes to the machine's own
    invitation. An invitation cannot exceed the inviter's scope.
 9. **Optional SSH access.** Off by default; when enabled, any paired device can
    reach the host's `sshd`.
+10. **Push confidentiality.** Notification content never leaves the device pair
+    in plaintext.
 
 ## What Raemote does not protect
 
@@ -67,7 +86,7 @@ SSH is not implemented by Raemote: it carries bytes to the machine's own
   that device's access. App port scopes do not restrict SSH.
 - **A compromised or malicious server owner.** Raemote trusts the machine owner.
 - **Metadata.** Relays and network observers can see that a connection happened
-  and its endpoints.
+  and its endpoints; the push relay sees routing metadata and ciphertext sizes.
 - **Pairing-link phishing.** Anyone who obtains a live pairing link before it
   expires can pair a device.
 
@@ -87,6 +106,8 @@ SSH is not implemented by Raemote: it carries bytes to the machine's own
 | Duplicate daemons | Single-instance OS lock on `~/.raemote/daemon.lock` |
 | Local log disclosure | Logs under `~/.raemote`, rotating and capped |
 | Outbound proxy trust | Optional and explicit; proxies iroh relay/discovery HTTP(S) only |
+| Push forgery or replay | Server bearer token + Ed25519 signature, timestamp, single-use nonce, node binding |
+| Plaintext exposure to relay/APNs | AES-256-GCM per-device envelope; only routing metadata leaves the pair |
 
 ## Assumptions and limitations
 
@@ -106,3 +127,6 @@ SSH is not implemented by Raemote: it carries bytes to the machine's own
 - **Scopes are port-granular.** Two apps sharing a port are one unit.
 - **A pinned `bind.token` takes its scope from `bind.allow_ports`.** Set both
   together to keep a restricted link across restarts.
+- **Hosted services see what their trust tables say they see.** The push relay
+  sees ciphertext and routing metadata; the entitlement service sees App Store
+  transaction data and account/plan mappings. Neither sees notification content.

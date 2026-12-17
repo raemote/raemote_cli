@@ -70,6 +70,8 @@ The CLI prints a one-line update hint to stderr at most once a day; set
 ```sh
 raemote pair                     # pairing link granting every app (QR code too)
 raemote pair --ports 3000,8080   # restricted link: only these apps
+raemote pair --all               # grant every app, overriding a configured default
+raemote pair --ttl 3153600000    # long-lived link (seconds)
 ```
 
 Open the Raemote app, tap **+**, scan the QR code (or paste the link via
@@ -117,7 +119,7 @@ nickname too until you set an explicit one.
 ## SSH
 
 Raemote can forward SSH over the same encrypted iroh tunnel (no port forwarding
-on your router, no separate `pigeons` tool). On the server, with an `sshd`
+on your router, no separate tunnel tool). On the server, with an `sshd`
 listening on loopback:
 
 ```sh
@@ -190,53 +192,67 @@ passwordless servers.
 
 ## Push notifications
 
-Push is opt-in and currently supports a paired **iOS** client. `raemoted`
-encrypts the title, body, and tap target with the phone's per-pairing
-AES-256-GCM key; the relay sees routing metadata and ciphertext, never the
-content. The public relay lives in
+Push is opt-in and currently targets paired **iOS** devices. `raemoted`
+encrypts the title, body, and tap target with the phone's per-device AES-256-GCM
+key and signs every request to the push relay; the relay sees routing metadata
+and ciphertext, never the content. The public relay lives in
 [`raemote_push_relay`](https://github.com/raemote/raemote_push_relay) and can be
 self-hosted; it is not required to build or run `raemote_cli`.
 
-1. Start the public relay or the mock path from its README, then point the
-   daemon at it:
+**With the hosted service (the official iOS app).** Open a paired server in the
+app, choose **Notifications**, and turn it on. The app creates an invisible
+Raemote account, obtains a server-scoped credential from the entitlement
+service, installs it into `raemoted` over the authenticated iroh channel, and
+registers the phone's APNs token. No server configuration is needed.
 
-   ```sh
-   raemote config set push.relay_url http://127.0.0.1:8787
-   raemote config set push.server_token <server-token>
-   raemote config set push.server_id 00000000-0000-4000-8000-000000000002
-   raemote config set push.allow_insecure_loopback true
-   raemote config set push.enabled true
-   raemote reload
-   ```
+**With a self-hosted relay.** Start the public relay or its mock mode from its
+README, issue a server credential through the relay's admin API, then point the
+daemon at it:
 
-2. Register the phone in the app, then send:
+```sh
+raemote config set push.relay_url http://127.0.0.1:8787
+raemote config set push.server_token <server-token>
+raemote config set push.server_id 00000000-0000-4000-8000-000000000002
+raemote config set push.allow_insecure_loopback true
+raemote config set push.enabled true
+raemote reload
+```
 
-   ```sh
-   raemote notify "<phone-node-id|name>" --title "Build finished" --content "All green"
-   raemote notify "<phone-node-id|name>" --title "Terminal" --content "Session ready" --ssh
-   raemote notify "<phone-node-id|name>" --title "Preview" --content "Open the app" \
-     --app my-app --path /dashboard
-   ```
+The app's relay and entitlement URLs are build-time settings
+(`RAEMOTE_PUSH_RELAY_URL`, `RAEMOTE_ENTITLEMENT_URL` in `Shared.xcconfig`); a
+self-hosted iOS build overrides them in `Local.xcconfig`.
 
-   `--dry-run` validates and encrypts without contacting the relay. `--id`
-   reuses a message id after a failed attempt. `--private` hides the preview on
-   the lock screen.
+Send a notification:
+
+```sh
+raemote notify "<phone-node-id|name>" --title "Build finished" --content "All green"
+raemote notify "<phone-node-id|name>" --title "Terminal" --content "Session ready" --ssh
+raemote notify "<phone-node-id|name>" --title "Preview" --content "Open the app" \
+  --app my-app --path /dashboard
+```
+
+`--dry-run` validates and encrypts without contacting the relay. `--id`
+reuses a message id after a failed attempt. `--private` hides the preview on
+the lock screen. `--ttl` and `--collapse` tune APNs delivery; `--ssh --user`
+and `--app --path` choose the tap destination.
 
 `raemote status` shows the cached plan (`free` or `pro`), its daily push limit,
-and the last refresh error. The relay enforces quota on every request; the local
-snapshot is diagnostic only. The iOS app offers Raemote Pro (more daily
-notifications and more devices/servers); self-hosted operators set plans
-through the relay's admin CLI or API.
+and the last refresh error. The relay enforces quota on every request; the
+local snapshot is diagnostic only. The iOS app offers **Raemote Pro** (more
+daily notifications and more devices/servers); self-hosted operators set plans
+through the relay's admin API or the hosted entitlement service. The limits are
+data, not hard-coded: free = 50 pushes/day, 2 devices, 1 server; pro = 5000
+pushes/day, 10 devices, 10 servers (`raemote_push_relay/worker/src/plan-policy.json`).
 
 Push is separate from SSH and app access: core tunnelling, SSH, and encryption
-stay free; the paid plan only increases push/device/server limits.
+stay free; the paid plan only raises push/device/server limits.
 
 ## Commands
 
 ```sh
 raemote status                        # running? how many apps found?
 raemote discover                      # rescan now (also runs every 30s)
-raemote connect [<uri|node-id>]       # browse this server's apps in a local web UI
+raemote connect [<uri|node-id|nickname|prefix>]  # browse apps in a local web UI
 raemote ssh [--proxy] [user@]<node-id|nickname|prefix>  # --proxy for scp/sftp
 raemote servers list                  # remembered servers for connect/ssh
 raemote servers rename <id|prefix> <nickname>

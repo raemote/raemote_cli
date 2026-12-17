@@ -178,6 +178,34 @@ If a session that started fast turns slow, the tunnel lost its direct path:
   The relay needs iroh-relay 1.6.0+ with `relay_urls`; for an older private
   relay only, set `network.min_relay_protocol_version = "v2"` temporarily.
 
+## Notifications don't arrive
+
+Notifications are opt-in per server and device. Check the chain from the
+server outwards:
+
+1. In the iOS app, open the paired server and confirm **Notifications** is on
+   and shows **Registered** for this iPhone. Use **Send Test Notification**.
+2. Run `raemote status` on the server. It prints whether push is enabled, the
+   relay URL, the registered device count, and the cached plan (with the last
+   entitlement refresh error, if any).
+3. `raemote notify <device> --title hi --content test --dry-run` validates the
+target and encrypts locally without contacting the relay; remove `--dry-run` to
+send.
+4. If the relay is unreachable, check that it serves HTTPS (plain HTTP is only
+accepted for exact loopback hosts) and that the server can reach it. A
+self-hosted relay needs its own APNs key and `APNsEnvironment` matching the
+app's build (sandbox for development, production for Release/TestFlight).
+
+Quota exhaustion is reported by the relay on every push; the next reset is
+midnight UTC. Pro status comes from the relay's plan snapshot, refreshed by
+`raemoted` every ten minutes and after a credential install. If a purchase is
+not reflected, use **Restore Purchases** in the app and then check
+`raemote status` again.
+
+The Notifications tab in the app shows recent history (newest 100, cleared when
+the server is removed) and today's account-wide usage as reported through the
+paired server.
+
 ## The service doesn't start at login
 
 ```sh

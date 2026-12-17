@@ -24,11 +24,23 @@ xcodebuild -project "Raemote Connector.xcodeproj" -scheme "Raemote Connector" \
   -destination 'platform=iOS Simulator,name=iPhone 17' test
 ```
 
+Push relay and entitlement (from each repository's `worker/`):
+
+```sh
+cd raemote_push_relay/worker && pnpm run typecheck && pnpm test
+cd raemote_entitlement/worker && pnpm run typecheck && pnpm test
+```
+
 Server unit tests cover token minting/expiry/lockout, revocation and
 persistence, per-device scopes and invitations, rate/concurrency limiters, IPC,
-discovery filtering and title parsing, proxy rewriting, connector app ports and
-the endpoint watchdog. iOS tests cover proxy request rewriting/auth, invite
-access logic, `OwnedFileDescriptor`, SSH key blobs, and terminal font metrics.
+discovery filtering and title parsing, proxy rewriting, connector app ports,
+SSH helpers, update checks, push envelope/signing/routes, and the endpoint
+watchdog. iOS tests cover proxy request rewriting/auth, invite access logic,
+`OwnedFileDescriptor`, SSH key blobs, and terminal font metrics. Relay tests
+cover signed push flow, idempotency, quota, rate limits, admin provisioning,
+entitlement plan snapshots, invalid APNs tokens, and the frozen signature
+vector; entitlement tests cover account/plan flows, StoreKit verification,
+server enrollment, and Apple notification handling.
 
 ## Manual matrix
 
@@ -125,6 +137,7 @@ row; file anything that fails.
 | I2 | Disable a server toggle and send again. | Notification does not arrive for that server. |
 | I3 | Subscribe to Pro in App Store sandbox. | App Store sends the server notification; plan updates to Pro and the daily notification quota increases to the Pro tier limit. |
 | I4 | Restore purchases and cancel/renew flow. | Restore is idempotent; plan updates on renewal/expiry; **Delete Raemote Account** removes push account data. |
+| I5 | Open the **Notifications** tab after several pushes and open one. | History shows the newest entries once each; tapping opens the target app/SSH/server; today's quota matches `raemote status`. |
 
 ## Recorded results
 
