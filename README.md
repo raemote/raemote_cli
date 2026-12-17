@@ -219,8 +219,11 @@ raemote reload
 ```
 
 The app's relay and entitlement URLs are build-time settings
-(`RAEMOTE_PUSH_RELAY_URL`, `RAEMOTE_ENTITLEMENT_URL` in `Shared.xcconfig`); a
-self-hosted iOS build overrides them in `Local.xcconfig`.
+(`RAEMOTE_PUSH_RELAY_URL`, `RAEMOTE_ENTITLEMENT_URL` in `Shared.xcconfig`):
+Debug builds point at the sandbox pair, Release builds at production. A
+self-hosted iOS build overrides them in `Local.xcconfig`. `raemote_cli` itself
+never hard-codes a hosted URL — `raemoted` uses whatever credential/relay URL
+the app installs over iroh or you configure manually.
 
 Send a notification:
 
