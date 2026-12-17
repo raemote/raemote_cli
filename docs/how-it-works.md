@@ -53,6 +53,13 @@ Three application protocols run over it: `raemote/bind/0` pairs a device;
 carries one raw SSH stream to the host's own `sshd` when SSH forwarding is
 enabled.
 
+On the client side, each app is bridged to loopback under its own stable, publicly
+trusted HTTPS origin (`https://<app-slug>-<node8>.r.pulsealkaid.com:<port>`).
+The whole `*.r.pulsealkaid.com` namespace resolves to loopback; the clients
+share one wildcard certificate cached locally. The key is public by design — the
+namespace never resolves off-device — and every app gets its own secure cookie
+jar, Passkey/WebAuthn origin and PWA-capable origin.
+
 ## Staying connected
 
 `raemoted` watches its network path. If the relay task stalls (repeated

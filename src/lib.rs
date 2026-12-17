@@ -58,6 +58,7 @@ pub mod iroh_stream;
 pub mod lock;
 pub mod logs;
 pub mod mdns;
+pub mod origin;
 pub mod proxy;
 pub mod push;
 pub mod qr;

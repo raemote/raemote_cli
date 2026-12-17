@@ -1,10 +1,10 @@
 //! The local reverse-proxy web client behind `raemote connect`.
 //!
 //! [`run`] pairs this machine's CLI identity with a remote `raemoted` (when a
-//! `raemote://bind?…` URI is given), then serves a tiny embedded web UI on
-//! `127.0.0.1:<port>` that lists the server's apps and proxies every request to
-//! them over the same iroh connection the iOS app uses. The index is only the
-//! launcher: **each app gets its own stable loopback port** (allocated from
+//! `raemote://bind?…` URI is given), then serves a tiny embedded web UI that
+//! lists the server's apps and proxies every request to them over the same
+//! iroh connection the iOS app uses. The index is only the launcher: **each app
+//! gets its own stable loopback port** (allocated from
 //! `APP_PORT_FIRST..=APP_PORT_LAST` and persisted in `connector.json`) whose
 //! whole origin maps to the app's root, so relative *and* root-absolute URLs,
 //! cookies and site data behave exactly as they do on the server — the same
@@ -13,10 +13,13 @@
 //! traffic (no extra dependencies, bodies and WebSockets stream through
 //! untouched), and a single embedded HTML template with no JavaScript.
 //!
-//! Each local listener answers only requests whose `Host` is
-//! `127.0.0.1:<its port>` (DNS-rebinding protection) and holds no secrets of
-//! its own — access control is the server's device authorization, keyed by
-//! this machine's `~/.raemote/client.key` identity.
+//! Every local listener speaks HTTPS under the shared, publicly trusted
+//! loopback wildcard certificate (`crate::origin`), with its own hostname
+//! `<app-slug>-<node8>.r.pulsealkaid.com:<port>` (and `apps-<node8>…` for the
+//! index). Each listener answers only its own origin host (or `127.0.0.1` on
+//! its port) — a foreign `Host` is a DNS-rebinding page and is refused. The
+//! listener holds no secrets of its own: access control is the server's device
+//! authorization, keyed by this machine's `~/.raemote/client.key` identity.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -33,11 +36,12 @@ use iroh::endpoint::presets;
 use iroh::endpoint::{RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio_rustls::TlsAcceptor;
 
 use crate::iroh_stream::IrohStream;
+use crate::origin;
 
 const SERVE_ALPN: &[u8] = b"raemote/0";
 const BIND_ALPN: &[u8] = b"raemote/bind/0";
@@ -93,7 +97,12 @@ pub async fn run(target: Option<&str>, port: u16, open: bool) -> Result<()> {
     }
     let ports = Arc::new(AppPorts::new(node, port, state_path()?));
 
-    let url = format!("http://127.0.0.1:{port}");
+    // Every loopback listener speaks HTTPS under the shared loopback wildcard
+    // certificate; it is cached locally and refreshed from the published bundle.
+    let cert = origin::load_cert().await?;
+    let acceptor = origin::tls_acceptor(&cert)?;
+
+    let url = origin::index_url(&node.to_string(), port);
     println!("Raemote Connector — {}", info.name);
     println!("  web UI: {url}");
     println!("Press Ctrl-C to stop.");
@@ -101,7 +110,7 @@ pub async fn run(target: Option<&str>, port: u16, open: bool) -> Result<()> {
         open_browser(&url);
     }
 
-    serve(remote, ports, port).await
+    serve(remote, ports, port, acceptor).await
 }
 
 /// `raemote://bind?node=<id>&token=<hex>&exp=<unix>` → `(node id, token)`.
@@ -166,6 +175,11 @@ struct ClientState {
     /// servers running the same app name never share an origin.
     #[serde(default)]
     ports: HashMap<String, u16>,
+    /// Stable per-app hostname slugs, keyed like `ports`. Allocated once from
+    /// the app name and kept across renames so the browser origin (and its
+    /// site data) survives.
+    #[serde(default)]
+    slugs: HashMap<String, String>,
     /// Known servers keyed by their full node id. `connect` records the
     /// server's display name; `ssh` records the node alone. A nickname is an
     /// explicit local override set with `raemote servers rename`.
@@ -730,10 +744,10 @@ async fn fetch_info(remote: &Remote) -> Result<ServerInfo> {
 /// origin maps to the app's root (`/x` on this port is forwarded as
 /// `/app/<name>/x`), exactly like the iOS app's per-app proxy ports. That is
 /// what makes both relative and root-absolute URLs inside a page resolve to
-/// the right app, and it keeps two apps' cookies and site data from sharing
-/// one origin. Assignments are persisted in `connector.json` under the key
-/// `<node-id>/<app-name>` so they are stable across runs and never collide
-/// across servers.
+/// the right app, and — together with a unique hostname per app — it keeps two
+/// apps' cookies and site data from sharing one origin. Assignments are
+/// persisted in `connector.json` under the key `<node-id>/<app-name>` so they
+/// are stable across runs and never collide across servers.
 struct AppPorts {
     node: EndpointId,
     index_port: u16,
@@ -749,6 +763,8 @@ struct PortsInner {
     /// added or replaced). This is the single source of truth for a key's
     /// port; a live listener is one that is also in `live`.
     stored: HashMap<String, u16>,
+    /// Persisted hostname slugs, keyed like `stored`.
+    slugs: HashMap<String, String>,
     /// Keys that have a live listener this run.
     live: HashSet<String>,
 }
@@ -776,14 +792,30 @@ impl PortsInner {
     }
 }
 
-/// A freshly bound app listener awaiting its accept loop: (app, port, socket).
-type PendingListener = (String, u16, std::net::TcpListener);
+/// A live app origin on the loopback listener: its port and hostname slug.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppLink {
+    port: u16,
+    slug: String,
+    /// Full loopback host (`<slug>-<node8>.r.pulsealkaid.com`).
+    host: String,
+}
+
+/// A freshly bound app listener awaiting its accept loop.
+struct PendingListener {
+    name: String,
+    port: u16,
+    host: String,
+    listener: std::net::TcpListener,
+}
 
 impl AppPorts {
     fn new(node: EndpointId, index_port: u16, state_path: PathBuf) -> Self {
-        let stored = read_state(&state_path)
-            .map(|state| state.ports)
-            .unwrap_or_default();
+        let state = read_state(&state_path);
+        let (stored, slugs) = match state {
+            Some(state) => (state.ports, state.slugs),
+            None => (HashMap::new(), HashMap::new()),
+        };
         Self {
             node,
             index_port,
@@ -792,6 +824,7 @@ impl AppPorts {
             last: APP_PORT_LAST,
             inner: Mutex::new(PortsInner {
                 stored,
+                slugs,
                 ..PortsInner::default()
             }),
         }
@@ -801,39 +834,72 @@ impl AppPorts {
         format!("{}/{}", self.node, app)
     }
 
-    /// The port an app of *this* server is being served on right now.
-    fn live_port(&self, app: &str) -> Option<u16> {
-        self.inner
-            .lock()
-            .expect("ports poisoned")
-            .live_port(&self.key(app))
+    /// The origin an app of *this* server is being served on right now.
+    fn live_link(&self, app: &str) -> Option<AppLink> {
+        let inner = self.inner.lock().expect("ports poisoned");
+        let key = self.key(app);
+        inner.live_port(&key).map(|port| {
+            let slug = inner
+                .slugs
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| origin::app_slug(app));
+            let host = origin::app_host(&self.node.to_string(), &slug);
+            AppLink { port, slug, host }
+        })
     }
 
-    /// Give every app in `apps` a listener (allocating and persisting ports as
-    /// needed) and return the name→port map the index renders links from. An
-    /// app with no free port is simply absent — its link falls back to the
-    /// path-form `/app/<name>` on the index port.
-    fn ensure(&self, remote: &Arc<Remote>, apps: &[CatalogEntry]) -> HashMap<String, u16> {
+    /// Give every app in `apps` a listener (allocating and persisting ports and
+    /// hostname slugs as needed) and return the name → origin map the index
+    /// renders links from. An app with no free port is simply absent — its link
+    /// falls back to the path-form `/app/<name>` on the index port.
+    fn ensure(
+        &self,
+        remote: &Arc<Remote>,
+        apps: &[CatalogEntry],
+        acceptor: &TlsAcceptor,
+    ) -> HashMap<String, AppLink> {
         let (map, pending) = self.assign_all(apps);
-        for (name, port, listener) in pending {
-            let listener = match tokio::net::TcpListener::from_std(listener) {
+        for pending in pending {
+            let listener = match tokio::net::TcpListener::from_std(pending.listener) {
                 Ok(listener) => listener,
                 Err(err) => {
-                    eprintln!("warning: could not serve app {name}: {err}");
+                    eprintln!("warning: could not serve app {}: {err}", pending.name);
                     continue;
                 }
             };
             let remote = remote.clone();
+            let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 loop {
                     let Ok((sock, _)) = listener.accept().await else {
                         return;
                     };
-                    let (rd, wr) = sock.into_split();
+                    let acceptor = acceptor.clone();
                     let remote = remote.clone();
-                    let name = name.clone();
+                    let name = pending.name.clone();
+                    let host = pending.host.clone();
+                    let port = pending.port;
                     tokio::spawn(async move {
-                        handle_conn(rd, wr, remote, port, Route::App(name)).await;
+                        match acceptor.accept(sock).await {
+                            Ok(tls) => {
+                                let (rd, wr) = tokio::io::split(tls);
+                                handle_conn(
+                                    rd,
+                                    wr,
+                                    remote,
+                                    port,
+                                    Route::App {
+                                        name,
+                                        expected_host: host,
+                                    },
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                tracing::debug!(?err, "loopback TLS handshake failed");
+                            }
+                        }
                     });
                 }
             });
@@ -841,17 +907,35 @@ impl AppPorts {
         map
     }
 
-    /// The allocation half of [`ensure`](Self::ensure): bind a port for every
-    /// app that doesn't have one yet, persist any changes, and return the
-    /// name→port map plus the listeners still to be spawned (split out so the
-    /// port logic is unit-testable without an iroh endpoint).
-    fn assign_all(&self, apps: &[CatalogEntry]) -> (HashMap<String, u16>, Vec<PendingListener>) {
+    /// The allocation half of [`ensure`](Self::ensure): bind a port and assign
+    /// a hostname slug for every app that doesn't have them yet, persist any
+    /// changes, and return the name → origin map plus the listeners still to
+    /// be spawned (split out so the logic is unit-testable without an iroh
+    /// endpoint or TLS).
+    fn assign_all(
+        &self,
+        apps: &[CatalogEntry],
+    ) -> (HashMap<String, AppLink>, Vec<PendingListener>) {
         let mut pending = Vec::new();
         let mut changed = false;
+        let node = self.node.to_string();
         let (map, stored) = {
             let mut inner = self.inner.lock().expect("ports poisoned");
+            let node_prefix = format!("{node}/");
             for app in apps {
                 let key = self.key(&app.name);
+                let missing_slug = !inner.slugs.contains_key(&key);
+                if missing_slug {
+                    let base = origin::app_slug(&app.name);
+                    let slugs = &inner.slugs;
+                    let slug = origin::unique_slug(&base, |candidate| {
+                        slugs.iter().any(|(other, slug)| {
+                            other.starts_with(&node_prefix) && other != &key && slug == candidate
+                        })
+                    });
+                    inner.slugs.insert(key.clone(), slug);
+                    changed = true;
+                }
                 if inner.live.contains(&key) {
                     continue;
                 }
@@ -862,22 +946,41 @@ impl AppPorts {
                 if before != Some(port) {
                     changed = true;
                 }
-                pending.push((app.name.clone(), port, listener));
+                let slug = inner
+                    .slugs
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| app.name.clone());
+                let host = origin::app_host(&node, &slug);
+                pending.push(PendingListener {
+                    name: app.name.clone(),
+                    port,
+                    host,
+                    listener,
+                });
             }
             let map = apps
                 .iter()
                 .filter_map(|app| {
-                    inner
-                        .live_port(&self.key(&app.name))
-                        .map(|port| (app.name.clone(), port))
+                    let key = self.key(&app.name);
+                    inner.live_port(&key).map(|port| {
+                        let slug = inner
+                            .slugs
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| app.name.clone());
+                        let host = origin::app_host(&node, &slug);
+                        (app.name.clone(), AppLink { port, slug, host })
+                    })
                 })
                 .collect();
-            let stored = changed.then(|| inner.stored.clone());
+            let stored = changed.then(|| (inner.stored.clone(), inner.slugs.clone()));
             (map, stored)
         };
-        if let Some(ports) = stored {
+        if let Some((ports, slugs)) = stored {
             let mut state = read_state(&self.state_path).unwrap_or_default();
             state.ports = ports;
+            state.slugs = slugs;
             if let Err(err) = write_state(&self.state_path, &state) {
                 eprintln!("warning: could not remember app ports: {err:#}");
             }
@@ -889,11 +992,7 @@ impl AppPorts {
     /// (previous) port is tried first for origin stability; otherwise the
     /// first free port in the range that collides with neither our listeners,
     /// the index, nor any other stored assignment is used.
-    fn assign(
-        &self,
-        inner: &mut PortsInner,
-        key: &str,
-    ) -> Option<(u16, std::net::TcpListener)> {
+    fn assign(&self, inner: &mut PortsInner, key: &str) -> Option<(u16, std::net::TcpListener)> {
         let usable = |inner: &PortsInner, port: u16| {
             port != self.index_port
                 && !inner.is_bound(port)
@@ -931,7 +1030,12 @@ impl AppPorts {
 // Local server
 // ---------------------------------------------------------------------------
 
-async fn serve(remote: Arc<Remote>, ports: Arc<AppPorts>, port: u16) -> Result<()> {
+async fn serve(
+    remote: Arc<Remote>,
+    ports: Arc<AppPorts>,
+    port: u16,
+    acceptor: TlsAcceptor,
+) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .with_context(|| {
@@ -941,9 +1045,15 @@ async fn serve(remote: Arc<Remote>, ports: Arc<AppPorts>, port: u16) -> Result<(
         let (sock, _) = listener.accept().await?;
         let remote = remote.clone();
         let ports = ports.clone();
-        let (rd, wr) = sock.into_split();
+        let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            handle_conn(rd, wr, remote, port, Route::Index(ports)).await;
+            match acceptor.accept(sock).await {
+                Ok(tls) => {
+                    let (rd, wr) = tokio::io::split(tls);
+                    handle_conn(rd, wr, remote, port, Route::Index { ports, acceptor }).await;
+                }
+                Err(err) => tracing::debug!(?err, "loopback TLS handshake failed"),
+            }
         });
     }
 }
@@ -951,9 +1061,12 @@ async fn serve(remote: Arc<Remote>, ports: Arc<AppPorts>, port: u16) -> Result<(
 /// What a local listener serves: the index (and legacy `/app/…` links) on
 /// `--port`, or one app's whole origin on its own port.
 enum Route {
-    Index(Arc<AppPorts>),
+    Index {
+        ports: Arc<AppPorts>,
+        acceptor: TlsAcceptor,
+    },
     /// An app's own port: every path is forwarded under `/app/<name>/…`.
-    App(String),
+    App { name: String, expected_host: String },
 }
 
 /// The origin-form target a request on an app's own port is forwarded as: the
@@ -973,13 +1086,11 @@ fn app_target(name: &str, path: &str, query: &str) -> String {
     target
 }
 
-async fn handle_conn(
-    mut rd: OwnedReadHalf,
-    wr: OwnedWriteHalf,
-    remote: Arc<Remote>,
-    port: u16,
-    route: Route,
-) {
+async fn handle_conn<R, W>(mut rd: R, wr: W, remote: Arc<Remote>, port: u16, route: Route)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut wr = wr;
     let buf = match read_head(&mut rd).await {
         Some(buf) => buf,
@@ -996,11 +1107,15 @@ async fn handle_conn(
         let _ = write_error(&mut wr, "400 Bad Request", "malformed request").await;
         return;
     };
-    if !host_allowed(&head, port) {
+    let expected_host = match &route {
+        Route::Index { ports, .. } => origin::index_host(&ports.node.to_string()),
+        Route::App { expected_host, .. } => expected_host.clone(),
+    };
+    if !host_allowed(&head, &expected_host, port) {
         let _ = write_error(
             &mut wr,
             "403 Forbidden",
-            "this service only answers on 127.0.0.1",
+            "this service only answers on its own loopback origin",
         )
         .await;
         return;
@@ -1008,20 +1123,28 @@ async fn handle_conn(
 
     let (path, query) = split_query(&head.target);
     match route {
-        Route::App(name) => {
+        Route::App { name, .. } => {
             head.set_target(&app_target(&name, path, query));
             forward(rd, &mut wr, &remote, head, leftover).await;
         }
-        Route::Index(ports) => {
+        Route::Index { ports, acceptor } => {
             if path == "/" {
                 let refresh = query.split('&').any(|param| param == "refresh=1");
-                handle_index(&mut wr, &remote, &ports, refresh, head.method == "HEAD").await;
+                handle_index(
+                    &mut wr,
+                    &remote,
+                    &ports,
+                    &acceptor,
+                    refresh,
+                    head.method == "HEAD",
+                )
+                .await;
                 return;
             }
             if let Some(rest) = path.strip_prefix("/app/") {
                 let app_name = rest.split('/').next().unwrap_or(rest);
-                let port = ports.live_port(app_name);
-                if let Some(location) = redirect_location(rest, query, port) {
+                let link = ports.live_link(app_name);
+                if let Some(location) = redirect_location(rest, query, link.as_ref()) {
                     let _ = write_redirect(&mut wr, &location).await;
                     return;
                 }
@@ -1032,7 +1155,7 @@ async fn handle_conn(
 }
 
 /// Read through to the end of the request head (bounded and timed).
-async fn read_head(rd: &mut OwnedReadHalf) -> Option<Vec<u8>> {
+async fn read_head<R: AsyncRead + Unpin>(rd: &mut R) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     loop {
@@ -1136,16 +1259,15 @@ fn split_query(target: &str) -> (&str, &str) {
     target.split_once('?').unwrap_or((target, ""))
 }
 
-/// Only requests addressed to `127.0.0.1:<port>` are served. A *wrong* Host
-/// (a DNS-rebinding page) is refused; a *missing* Host (HTTP/1.0 tools) passes,
-/// since HTTP/1.1 browsers always send the attacker's domain.
-fn host_allowed(head: &Head, port: u16) -> bool {
-    let expected = format!("127.0.0.1:{port}");
+/// Only requests addressed to this listener's own origin are served. A *wrong*
+/// Host (a DNS-rebinding page) is refused; a *missing* Host (HTTP/1.0 tools)
+/// passes, since HTTP/1.1 browsers always send the attacker's domain.
+fn host_allowed(head: &Head, expected_host: &str, port: u16) -> bool {
     for line in &head.headers {
         if let Some((name, value)) = line.split_once(':')
             && name.trim().eq_ignore_ascii_case("host")
         {
-            return value.trim().eq_ignore_ascii_case(&expected);
+            return origin::host_is_ours(value, expected_host, port);
         }
     }
     true
@@ -1155,14 +1277,15 @@ fn host_allowed(head: &Head, port: u16) -> bool {
 // Index page
 // ---------------------------------------------------------------------------
 
-async fn handle_index(
-    wr: &mut OwnedWriteHalf,
+async fn handle_index<W: AsyncWrite + Unpin>(
+    wr: &mut W,
     remote: &Arc<Remote>,
     ports: &AppPorts,
+    acceptor: &TlsAcceptor,
     refresh: bool,
     head_only: bool,
 ) {
-    let (status, page) = match build_page(remote, ports, refresh).await {
+    let (status, page) = match build_page(remote, ports, acceptor, refresh).await {
         Ok(page) => ("200 OK", page),
         Err(err) => (
             "502 Bad Gateway",
@@ -1179,7 +1302,12 @@ async fn handle_index(
     .await;
 }
 
-async fn build_page(remote: &Arc<Remote>, ports: &AppPorts, refresh: bool) -> Result<String> {
+async fn build_page(
+    remote: &Arc<Remote>,
+    ports: &AppPorts,
+    acceptor: &TlsAcceptor,
+    refresh: bool,
+) -> Result<String> {
     if refresh {
         fetch_ok(remote, "POST", "/_hub/discover", "discovery refresh").await?;
     }
@@ -1189,18 +1317,18 @@ async fn build_page(remote: &Arc<Remote>, ports: &AppPorts, refresh: bool) -> Re
         serde_json::from_slice(&body).context("the server sent a malformed catalog")?;
     // Anything the catalog gained (e.g. via Refresh) gets its listener now,
     // before the links to it are rendered.
-    let app_ports = ports.ensure(remote, &catalog.apps);
-    Ok(render_page(&info, &catalog.apps, &app_ports))
+    let links = ports.ensure(remote, &catalog.apps, acceptor);
+    Ok(render_page(&info, &catalog.apps, &links))
 }
 
 /// `GET /app/<name>[/sub]` on the index port (an old bookmark, a stale tab,
-/// an icon URL) → the same place on the app's own port, where the app's whole
-/// origin lives. `app_port` is `None` for a name this server doesn't run —
-/// forwarding then lets the server answer authoritatively (404 JSON).
-fn redirect_location(rest: &str, query: &str, app_port: Option<u16>) -> Option<String> {
-    let app_port = app_port?;
+/// an icon URL) → the same place on the app's own origin host. `link` is `None`
+/// for a name this server doesn't run — forwarding then lets the server answer
+/// authoritatively (404 JSON).
+fn redirect_location(rest: &str, query: &str, link: Option<&AppLink>) -> Option<String> {
+    let link = link?;
     let sub = rest.split_once('/').map(|(_, sub)| sub).unwrap_or("");
-    let mut location = format!("http://127.0.0.1:{app_port}/");
+    let mut location = format!("https://{}:{}/", link.host, link.port);
     if !sub.is_empty() {
         location.push_str(sub);
     }
@@ -1211,7 +1339,7 @@ fn redirect_location(rest: &str, query: &str, app_port: Option<u16>) -> Option<S
     Some(location)
 }
 
-async fn write_redirect(wr: &mut OwnedWriteHalf, location: &str) -> std::io::Result<()> {
+async fn write_redirect<W: AsyncWrite + Unpin>(wr: &mut W, location: &str) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
@@ -1236,10 +1364,14 @@ struct CatalogEntry {
     port: u16,
 }
 
-/// Render the index. `ports` maps each app to its own loopback port (apps
+/// Render the index. `links` maps each app to its own loopback origin (apps
 /// without one — no free port left — fall back to path links on the index
-/// port, which the index redirects to the app port when it exists).
-fn render_page(info: &ServerInfo, apps: &[CatalogEntry], ports: &HashMap<String, u16>) -> String {
+/// port, which the index redirects to the app origin when it exists).
+fn render_page(
+    info: &ServerInfo,
+    apps: &[CatalogEntry],
+    links: &HashMap<String, AppLink>,
+) -> String {
     let count = format!(
         "{} app{}",
         apps.len(),
@@ -1255,7 +1387,7 @@ fn render_page(info: &ServerInfo, apps: &[CatalogEntry], ports: &HashMap<String,
             .to_string()
     } else {
         apps.iter()
-            .map(|app| app_row(app, ports.get(&app.name).copied()))
+            .map(|app| app_row(app, links.get(&app.name)))
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -1285,7 +1417,7 @@ fn render_error(title: &str, message: &str) -> String {
     )
 }
 
-fn app_row(app: &CatalogEntry, port: Option<u16>) -> String {
+fn app_row(app: &CatalogEntry, link: Option<&AppLink>) -> String {
     let label = app
         .title
         .as_deref()
@@ -1302,8 +1434,8 @@ fn app_row(app: &CatalogEntry, port: Option<u16>) -> String {
             format!("<span class=\"mono\">{}</span>", esc(&monogram))
         }
     };
-    let href = match port {
-        Some(port) => format!("http://127.0.0.1:{port}/"),
+    let href = match link {
+        Some(link) => format!("https://{}:{}/", link.host, link.port),
         None => format!("/app/{}", esc(&app.name)),
     };
     format!(
@@ -1388,13 +1520,11 @@ struct PumpErr {
     kind: PumpKind,
 }
 
-async fn forward(
-    mut rd: OwnedReadHalf,
-    wr: &mut OwnedWriteHalf,
-    remote: &Remote,
-    head: Head,
-    leftover: Vec<u8>,
-) {
+async fn forward<R, W>(mut rd: R, wr: &mut W, remote: &Remote, head: Head, leftover: Vec<u8>)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let prepared = prepare_forward_head(&head);
     // Only bodyless, non-upgrade requests may be replayed: a GET the server
     // never saw is safe to send again; a POST or a half-open WebSocket is not.
@@ -1440,15 +1570,19 @@ async fn forward(
     }
 }
 
-async fn try_forward_once(
-    rd: &mut OwnedReadHalf,
-    wr: &mut OwnedWriteHalf,
+async fn try_forward_once<R, W>(
+    rd: &mut R,
+    wr: &mut W,
     remote: &Remote,
     prepared: &[u8],
     leftover: &[u8],
     has_body: bool,
     upgrade: bool,
-) -> Result<bool, FwdErr> {
+) -> Result<bool, FwdErr>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let (mut send, recv) = remote
         .open_bi()
         .await
@@ -1507,7 +1641,10 @@ async fn try_forward_once(
 /// byte reached it. The first byte is bounded by [`FIRST_BYTE_TIMEOUT`]; after
 /// that the pump runs until the server finishes (QUIC's own idle timeout
 /// handles a dead peer).
-async fn pump_response(mut recv: RecvStream, wr: &mut OwnedWriteHalf) -> Result<bool, PumpErr> {
+async fn pump_response<W: AsyncWrite + Unpin>(
+    mut recv: RecvStream,
+    wr: &mut W,
+) -> Result<bool, PumpErr> {
     let mut responded = false;
     let mut first = true;
     let mut buf = [0u8; 8192];
@@ -1579,8 +1716,8 @@ fn prepare_forward_head(head: &Head) -> String {
 // Local response helpers
 // ---------------------------------------------------------------------------
 
-async fn write_response(
-    wr: &mut OwnedWriteHalf,
+async fn write_response<W: AsyncWrite + Unpin>(
+    wr: &mut W,
     status_line: &str,
     content_type: &str,
     body: &[u8],
@@ -1598,8 +1735,8 @@ async fn write_response(
     Ok(())
 }
 
-async fn write_error(
-    wr: &mut OwnedWriteHalf,
+async fn write_error<W: AsyncWrite + Unpin>(
+    wr: &mut W,
     status_line: &str,
     message: &str,
 ) -> std::io::Result<()> {
@@ -1805,14 +1942,22 @@ mod tests {
     #[test]
     fn host_gate_accepts_only_our_listener() {
         let port = 7788;
-        let allowed = parse_head("GET / HTTP/1.1\r\nHost: 127.0.0.1:7788\r\n").unwrap();
-        assert!(host_allowed(&allowed, port));
+        let expected = "apps-6f1a2b3c.r.pulsealkaid.com";
+        let allowed =
+            parse_head("GET / HTTP/1.1\r\nHost: apps-6f1a2b3c.r.pulsealkaid.com:7788\r\n").unwrap();
+        assert!(host_allowed(&allowed, expected, port));
+        let loopback = parse_head("GET / HTTP/1.1\r\nHost: 127.0.0.1:7788\r\n").unwrap();
+        assert!(host_allowed(&loopback, expected, port));
         let rebound = parse_head("GET / HTTP/1.1\r\nHost: evil.example\r\n").unwrap();
-        assert!(!host_allowed(&rebound, port));
-        let other_port = parse_head("GET / HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n").unwrap();
-        assert!(!host_allowed(&other_port, port));
+        assert!(!host_allowed(&rebound, expected, port));
+        let other_port =
+            parse_head("GET / HTTP/1.1\r\nHost: apps-6f1a2b3c.r.pulsealkaid.com:9999\r\n").unwrap();
+        assert!(!host_allowed(&other_port, expected, port));
+        let other_app =
+            parse_head("GET / HTTP/1.1\r\nHost: wiki-6f1a2b3c.r.pulsealkaid.com:7788\r\n").unwrap();
+        assert!(!host_allowed(&other_app, expected, port));
         let hostless = parse_head("GET / HTTP/1.1\r\nAccept: */*\r\n").unwrap();
-        assert!(host_allowed(&hostless, port));
+        assert!(host_allowed(&hostless, expected, port));
     }
 
     #[test]
@@ -1835,9 +1980,16 @@ mod tests {
                 port: 3000,
             },
         ];
-        let mut ports = HashMap::new();
-        ports.insert("wiki".to_string(), 7791u16);
-        let page = render_page(&info, &apps, &ports);
+        let mut links = HashMap::new();
+        links.insert(
+            "wiki".to_string(),
+            AppLink {
+                port: 7791,
+                slug: "wiki".to_string(),
+                host: origin::app_host(&node(9).to_string(), "wiki"),
+            },
+        );
+        let page = render_page(&info, &apps, &links);
         assert!(!page.contains("<script>"), "raw script must be escaped");
         assert!(page.contains("&lt;script&gt;"));
         assert!(
@@ -1845,9 +1997,13 @@ mod tests {
             "title token not re-expanded"
         );
         assert!(page.contains("Main &amp; &lt;Page&gt;"));
+        let expected_href = format!(
+            "href=\"https://{}:7791/\"",
+            origin::app_host(&node(9).to_string(), "wiki")
+        );
         assert!(
-            page.contains("href=\"http://127.0.0.1:7791/\""),
-            "an app with a port links to its own origin"
+            page.contains(&expected_href),
+            "an app with a port links to its own HTTPS origin: {page}"
         );
         assert!(
             page.contains("href=\"/app/notes\""),
@@ -1883,19 +2039,33 @@ mod tests {
                 port: 3000,
             },
         ];
-        let mut ports = HashMap::new();
-        ports.insert("wiki".to_string(), 7791u16);
-        let page = render_page(&info, &apps, &ports);
+        let mut links = HashMap::new();
+        links.insert(
+            "wiki".to_string(),
+            AppLink {
+                port: 7791,
+                slug: "wiki".to_string(),
+                host: origin::app_host(&node(9).to_string(), "wiki"),
+            },
+        );
+        let page = render_page(&info, &apps, &links);
         // Both link shapes — own origin and path fallback — open in a new tab
-        // with no opener handed to the app (different port = different origin).
+        // with no opener handed to the app.
         assert_eq!(
             page.matches("target=\"_blank\" rel=\"noopener\"").count(),
             2,
             "every app card opens in a new tab"
         );
-        assert!(page.contains(
-            "<a class=\"app\" href=\"http://127.0.0.1:7791/\" target=\"_blank\" rel=\"noopener\">"
-        ));
+        let expected_href = format!(
+            "href=\"https://{}:7791/\"",
+            origin::app_host(&node(9).to_string(), "wiki")
+        );
+        assert!(
+            page.contains(&format!(
+                "<a class=\"app\" {expected_href} target=\"_blank\" rel=\"noopener\">"
+            )),
+            "app links point at the app's HTTPS origin: {page}"
+        );
         assert!(
             page.contains(
                 "<a class=\"app\" href=\"/app/notes\" target=\"_blank\" rel=\"noopener\">"
@@ -2089,24 +2259,28 @@ mod tests {
         ports.first = 23100;
         ports.last = 23103;
         let (map, _listeners) = ports.assign_all(&apps());
-        assert_ne!(map["alpha"], 23100, "the index port is never assigned");
-        assert_ne!(map["alpha"], map["beta"]);
+        assert_ne!(map["alpha"].port, 23100, "the index port is never assigned");
+        assert_ne!(map["alpha"].port, map["beta"].port);
+        assert_ne!(
+            map["alpha"].host, map["beta"].host,
+            "apps never share a hostname"
+        );
 
         // Seed a stored port, then occupy it from "outside": the next run must
         // fall back to a different free port and persist the new assignment.
-        let stored = map["alpha"];
+        let stored = map["alpha"].port;
         drop(_listeners);
         let occupied = std::net::TcpListener::bind(("127.0.0.1", stored)).unwrap();
         let mut ports2 = AppPorts::new(node(9), 23100, path.clone());
         ports2.first = 23100;
         ports2.last = 23105;
         let (map2, _listeners2) = ports2.assign_all(&apps());
-        assert_ne!(map2["alpha"], stored);
-        assert_ne!(map2["alpha"], 23100);
+        assert_ne!(map2["alpha"].port, stored);
+        assert_ne!(map2["alpha"].port, 23100);
         let persisted = read_state(&path).unwrap();
         assert_eq!(
             persisted.ports.get(&format!("{}/alpha", node(9))),
-            Some(&map2["alpha"])
+            Some(&map2["alpha"].port)
         );
         drop(occupied);
     }
@@ -2138,10 +2312,16 @@ mod tests {
         ports.first = 23200;
         ports.last = 23205;
         let (map, _listeners) = ports.assign_all(&apps);
-        assert_ne!(map["alpha"], map["beta"]);
-        assert_eq!(ports.live_port("alpha"), Some(map["alpha"]));
-        assert_eq!(ports.live_port("beta"), Some(map["beta"]));
-        assert_eq!(ports.live_port("missing"), None);
+        assert_ne!(map["alpha"].port, map["beta"].port);
+        assert_eq!(
+            ports.live_link("alpha").map(|link| link.port),
+            Some(map["alpha"].port)
+        );
+        assert_eq!(
+            ports.live_link("beta").map(|link| link.port),
+            Some(map["beta"].port)
+        );
+        assert_eq!(ports.live_link("missing"), None);
     }
 
     #[test]
@@ -2172,15 +2352,21 @@ mod tests {
 
     #[test]
     fn stale_app_links_redirect_to_the_app_port() {
+        let link = AppLink {
+            port: 7791,
+            slug: "wiki".to_string(),
+            host: origin::app_host(&node(9).to_string(), "wiki"),
+        };
+        let base = format!("https://{}:7791", link.host);
         // /app/wiki → the app's whole origin
         assert_eq!(
-            redirect_location("wiki", "", Some(7791)),
-            Some("http://127.0.0.1:7791/".to_string())
+            redirect_location("wiki", "", Some(&link)),
+            Some(format!("{base}/"))
         );
-        // /app/wiki/favicon.ico?v=2 → same path+query on the app port
+        // /app/wiki/favicon.ico?v=2 → same path+query on the app origin
         assert_eq!(
-            redirect_location("wiki/favicon.ico", "v=2", Some(7791)),
-            Some("http://127.0.0.1:7791/favicon.ico?v=2".to_string())
+            redirect_location("wiki/favicon.ico", "v=2", Some(&link)),
+            Some(format!("{base}/favicon.ico?v=2"))
         );
         // A name this server doesn't run is not redirected — the server
         // answers authoritatively when the request is forwarded as-is.
@@ -2229,22 +2415,34 @@ mod tests {
         ports.last = 23109;
         let (map, listeners) = ports.assign_all(&apps());
         assert_eq!(map.len(), 2, "both apps got a port");
-        let (alpha, beta) = (map["alpha"], map["beta"]);
+        let (alpha, beta) = (map["alpha"].port, map["beta"].port);
         assert_ne!(alpha, beta, "apps never share an origin");
+        assert_eq!(map["alpha"].slug, "alpha");
+        assert_eq!(
+            map["alpha"].host,
+            format!("alpha-{}.r.pulsealkaid.com", &node(9).to_string()[..8])
+        );
         for port in [alpha, beta] {
             assert!((23100..=23109).contains(&port));
         }
         let state = read_state(&path).unwrap();
         assert_eq!(state.ports.get(&format!("{}/alpha", node(9))), Some(&alpha));
+        assert_eq!(
+            state.slugs.get(&format!("{}/alpha", node(9))),
+            Some(&"alpha".to_string())
+        );
 
-        // A fresh run reads the same file and reuses the same ports.
+        // A fresh run reads the same file and reuses the same ports and slugs.
         drop(listeners);
         let mut ports2 = AppPorts::new(node(9), 7788, path.clone());
         ports2.first = 23100;
         ports2.last = 23109;
         let (map2, _keep) = ports2.assign_all(&apps());
-        assert_eq!(map2["alpha"], alpha, "ports are stable across runs");
-        assert_eq!(map2["beta"], beta);
+        assert_eq!(
+            map2["alpha"], map["alpha"],
+            "ports and slugs are stable across runs"
+        );
+        assert_eq!(map2["beta"], map["beta"]);
 
         // Re-assigning on the same instance changes nothing.
         let (again, pending) = ports.assign_all(&apps());
@@ -2257,7 +2455,35 @@ mod tests {
         ports3.first = 23100;
         ports3.last = 23109;
         let (map3, _keep3) = ports3.assign_all(&apps());
-        assert_ne!(map3["alpha"], alpha, "two servers stay isolated");
-        assert_ne!(map3["alpha"], beta);
+        assert_ne!(map3["alpha"].port, alpha, "two servers stay isolated");
+        assert_ne!(map3["alpha"].port, beta);
+        assert_ne!(map3["alpha"].host, map["alpha"].host);
+    }
+
+    #[test]
+    fn colliding_app_names_get_distinct_slugs_within_a_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.json");
+        let apps = vec![
+            CatalogEntry {
+                name: "My App".to_string(),
+                title: None,
+                icon: None,
+                port: 1,
+            },
+            CatalogEntry {
+                name: "my_app".to_string(),
+                title: None,
+                icon: None,
+                port: 2,
+            },
+        ];
+        let mut ports = AppPorts::new(node(9), 7788, path);
+        ports.first = 23300;
+        ports.last = 23309;
+        let (map, _listeners) = ports.assign_all(&apps);
+        assert_eq!(map["My App"].slug, "my-app");
+        assert_eq!(map["my_app"].slug, "my-app-2");
+        assert_ne!(map["My App"].host, map["my_app"].host);
     }
 }

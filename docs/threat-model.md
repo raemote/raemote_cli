@@ -77,6 +77,11 @@ admin API; a server cannot declare itself Pro.
    reach the host's `sshd`.
 10. **Push confidentiality.** Notification content never leaves the device pair
     in plaintext.
+11. **Secure loopback origins.** Both clients bridge each app to a publicly
+    trusted HTTPS origin (`https://<app-slug>-<node8>.r.pulsealkaid.com:<port>`).
+    The wildcard certificate's private key is published on purpose: the
+    `*.r.pulsealkaid.com` namespace only resolves to loopback, so possessing
+    the key enables no network man-in-the-middle.
 
 ## What Raemote does not protect
 
@@ -87,8 +92,10 @@ admin API; a server cannot declare itself Pro.
 - **A compromised or malicious server owner.** Raemote trusts the machine owner.
 - **Metadata.** Relays and network observers can see that a connection happened
   and its endpoints; the push relay sees routing metadata and ciphertext sizes.
-- **Pairing-link phishing.** Anyone who obtains a live pairing link before it
-  expires can pair a device.
+- **Other local processes on the same device.** The published loopback
+  wildcard key lets a local process bind the app's port and present the same
+  hostname. The per-launch gate secret (iOS) and the port being held by the
+  client (desktop) limit this, and the namespace never resolves off-device.
 
 ## Mitigations
 
@@ -103,6 +110,7 @@ admin API; a server cannot declare itself Pro.
 | Revoked device with an open connection | Authorization re-checked per request |
 | Corrupt trust store | `~/.raemote` is `0700`; corrupt stores fail closed |
 | Resource exhaustion by a paired device | Per-device rate and concurrency limits |
+| Other local apps reaching an iOS loopback proxy | Per-launch 256-bit gate secret; 403 before any iroh stream; HTTPS + Secure cookie |
 | Duplicate daemons | Single-instance OS lock on `~/.raemote/daemon.lock` |
 | Local log disclosure | Logs under `~/.raemote`, rotating and capped |
 | Outbound proxy trust | Optional and explicit; proxies iroh relay/discovery HTTP(S) only |

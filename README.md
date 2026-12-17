@@ -91,10 +91,15 @@ raemote connect                              # reopen the last server
 raemote connect mymachine_1                  # nickname or unique node-id prefix
 ```
 
-It serves the app list at `http://127.0.0.1:7788` (`--port <n>` moves it,
-`--no-open` skips the browser), and every app then opens on **its own**
-`127.0.0.1` port (7790+) — so relative URLs, cookies and logins behave exactly
-as they do on the server. Requests stream end to end: bodies, server-sent
+It serves the app list at `https://apps-<node8>.r.pulsealkaid.com:7788`
+(`--port <n>` moves it, `--no-open` skips the browser), and every app then
+opens on **its own** HTTPS origin
+`https://<app-slug>-<node8>.r.pulsealkaid.com:<port>` (7790+) — a real,
+publicly trusted origin per app, so relative URLs, cookies, Passkeys and
+logins behave exactly as they do on the server. The hostname namespace only
+resolves to loopback (`*.r.pulsealkaid.com` → `127.0.0.1` / `::1`); `connect`
+caches the shared wildcard certificate in `~/.raemote/origin/` and refreshes
+it from the published bundle. Requests stream end to end: bodies, server-sent
 events and WebSockets pass through untouched. It runs on the server machine or
 any other computer.
 
