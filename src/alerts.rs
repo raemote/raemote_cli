@@ -288,8 +288,7 @@ pub fn load_state(path: &Path) -> Result<AlertState> {
 /// Persist alert state atomically with mode `0600`.
 pub fn save_state(path: &Path, state: &AlertState) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         crate::identity::restrict(parent, 0o700);
     }
     let tmp = path.with_extension("tmp");
@@ -483,7 +482,10 @@ mod tests {
     #[test]
     fn parses_and_validates_dates() {
         assert_eq!(parse_date("1970-01-01").unwrap(), 0);
-        assert_eq!(parse_date("2024-02-29").unwrap(), days_from_civil(2024, 2, 29));
+        assert_eq!(
+            parse_date("2024-02-29").unwrap(),
+            days_from_civil(2024, 2, 29)
+        );
         assert!(parse_date("2023-02-29").is_err());
         assert!(parse_date("2024-13-01").is_err());
         assert!(parse_date("24-01-01").is_err());

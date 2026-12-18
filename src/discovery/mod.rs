@@ -38,6 +38,9 @@ pub struct DiscoveryEngine {
     config: Arc<RwLock<Config>>,
     catalog: Arc<RwLock<Catalog>>,
     trigger: Arc<Notify>,
+    /// Signalled to rebuild the catalog from cached and exposed apps without a
+    /// network discovery scan (used by runtime `expose`/`unexpose`).
+    rebuild_trigger: Arc<Notify>,
     shutdown: Arc<Notify>,
     /// Bumped after every catalog rebuild; lets callers wait for a scan.
     catalog_generation: Arc<AtomicU64>,
@@ -51,10 +54,12 @@ pub struct DiscoveryEngine {
 
 impl DiscoveryEngine {
     /// Build an engine over shared config and catalog.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Arc<RwLock<Config>>,
         catalog: Arc<RwLock<Catalog>>,
         trigger: Arc<Notify>,
+        rebuild_trigger: Arc<Notify>,
         shutdown: Arc<Notify>,
         catalog_generation: Arc<AtomicU64>,
         last_scan: Arc<RwLock<Vec<Skipped>>>,
@@ -64,6 +69,7 @@ impl DiscoveryEngine {
             config,
             catalog,
             trigger,
+            rebuild_trigger,
             shutdown,
             catalog_generation,
             last_scan,
@@ -91,9 +97,11 @@ impl DiscoveryEngine {
                 .filter_map(|app| app.expires_at_unix)
                 .min();
             let expiry_wait = expiry.map(|at| Duration::from_secs(at.saturating_sub(unix_now())));
+            let mut scan = true;
             tokio::select! {
                 _ = self.shutdown.notified() => break,
                 _ = self.trigger.notified() => {}
+                _ = self.rebuild_trigger.notified() => scan = false,
                 _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
                 _ = async {
                     match expiry_wait {
@@ -102,7 +110,11 @@ impl DiscoveryEngine {
                     }
                 } => {}
             }
-            self.scan_once().await;
+            if scan {
+                self.scan_once().await;
+            } else {
+                self.rebuild_catalog();
+            }
         }
     }
 

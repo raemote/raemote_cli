@@ -48,6 +48,45 @@ exit 0
 EOS
 chmod 755 "$tmp/fakebin/loginctl" "$tmp/fakebin/launchctl"
 
+# Fake release APIs for the mirror-selection check. GITEE_TAG/GITHUB_TAG are
+# read from files so one script can cover a lagging mirror and a tie.
+REAL_CURL=$(command -v curl)
+export REAL_CURL
+cat > "$tmp/fakebin/curl" <<'EOS'
+#!/bin/sh
+url=""
+for arg in "$@"; do
+    case "$arg" in http://*|https://*) url="$arg" ;; esac
+done
+case "$url" in
+    *gitee.com/api/v5/repos/pppkin/raemote_cli/releases/latest*)
+        printf '{"tag_name":"%s"}\n' "$(cat "$FAKE_GITEE_TAG")" ;;
+    *api.github.com/repos/raemote/raemote_cli/releases/latest*)
+        printf '{"tag_name":"%s"}\n' "$(cat "$FAKE_GITHUB_TAG")" ;;
+    *)
+        exec "$REAL_CURL" "$@" ;;
+esac
+EOS
+chmod 755 "$tmp/fakebin/curl"
+mkdir -p "$tmp/mirror-home"
+echo 'v0.4.2' > "$tmp/gitee-tag"
+echo 'v0.5.0' > "$tmp/github-tag"
+mirror_out=$(HOME="$tmp/mirror-home" FAKE_GITEE_TAG="$tmp/gitee-tag" \
+    FAKE_GITHUB_TAG="$tmp/github-tag" PATH="$tmp/fakebin:$PATH" \
+    "$root/install.sh" --dry-run --json)
+case "$mirror_out" in
+    *'github.com/raemote/raemote_cli/releases/download/v0.5.0'*) ;;
+    *) echo "newer GitHub release not selected: $mirror_out" >&2; exit 1 ;;
+esac
+echo 'v0.5.0' > "$tmp/gitee-tag"
+mirror_out=$(HOME="$tmp/mirror-home" FAKE_GITEE_TAG="$tmp/gitee-tag" \
+    FAKE_GITHUB_TAG="$tmp/github-tag" PATH="$tmp/fakebin:$PATH" \
+    "$root/install.sh" --dry-run --json)
+case "$mirror_out" in
+    *'gitee.com/pppkin/raemote_cli/releases/download/v0.5.0'*) ;;
+    *) echo "tie did not prefer Gitee: $mirror_out" >&2; exit 1 ;;
+esac
+
 cat > "$tmp/stage/raemote" <<'EOS'
 #!/bin/sh
 set -eu

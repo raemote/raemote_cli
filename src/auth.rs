@@ -974,10 +974,7 @@ fn load_ssh_grants(path: &Path) -> HashMap<EndpointId, bool> {
             continue;
         };
         let Ok(id) = EndpointId::from_str(id_part) else {
-            tracing::warn!(
-                "ignoring invalid node id in {}: {id_part}",
-                path.display()
-            );
+            tracing::warn!("ignoring invalid node id in {}: {id_part}", path.display());
             continue;
         };
         let allowed = match grant_part.trim() {
@@ -1684,12 +1681,8 @@ mod tests {
         );
         assert!(!state.ssh_allowed(node(2)));
 
-        let explicit = state.mint_token_with_ssh(
-            Duration::from_secs(60),
-            None,
-            ports_scope(&[3000]),
-            true,
-        );
+        let explicit =
+            state.mint_token_with_ssh(Duration::from_secs(60), None, ports_scope(&[3000]), true);
         assert_eq!(
             state.authenticate(node(3), &explicit.token_hex),
             BindOutcome::Bound

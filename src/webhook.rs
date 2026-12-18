@@ -45,11 +45,7 @@ struct WebhookState {
 }
 
 impl WebhookState {
-    fn new(
-        config: Arc<RwLock<Config>>,
-        auth: Arc<AuthState>,
-        push: Arc<PushService>,
-    ) -> Self {
+    fn new(config: Arc<RwLock<Config>>, auth: Arc<AuthState>, push: Arc<PushService>) -> Self {
         Self {
             config,
             auth,
@@ -241,7 +237,10 @@ async fn handle_request_inner(
             "Content-Type must be application/json",
         );
     }
-    let collected = match Limited::new(req.into_body(), MAX_BODY_BYTES).collect().await {
+    let collected = match Limited::new(req.into_body(), MAX_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
             return error_response(
@@ -318,11 +317,7 @@ async fn handle_request_inner(
     let node = match crate::push::resolve_device(&state.auth, &device) {
         Ok(node) => node,
         Err(err) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "unknown_device",
-                &err.to_string(),
-            );
+            return error_response(StatusCode::BAD_REQUEST, "unknown_device", &err.to_string());
         }
     };
     let name = state
@@ -428,11 +423,7 @@ fn validate_payload(body: WebhookNotifyRequest) -> std::result::Result<Template,
     if let Some(collapse) = &body.collapse
         && let Err(err) = validate_collapse(collapse)
     {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            err.to_string(),
-        ));
+        return Err((StatusCode::BAD_REQUEST, "invalid_request", err.to_string()));
     }
     if body.app.is_some() && body.ssh {
         return Err((
@@ -458,11 +449,7 @@ fn validate_payload(body: WebhookNotifyRequest) -> std::result::Result<Template,
     if let Some(app) = body.app {
         let path = body.path.unwrap_or_else(|| "/".to_string());
         if let Err(err) = validate_app_path(&path) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                err.to_string(),
-            ));
+            return Err((StatusCode::BAD_REQUEST, "invalid_request", err.to_string()));
         }
         Ok(Template {
             title: body.title,
@@ -477,11 +464,7 @@ fn validate_payload(body: WebhookNotifyRequest) -> std::result::Result<Template,
         if let Some(user) = &body.user
             && let Err(err) = validate_username(user)
         {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                err.to_string(),
-            ));
+            return Err((StatusCode::BAD_REQUEST, "invalid_request", err.to_string()));
         }
         Ok(Template {
             title: body.title,

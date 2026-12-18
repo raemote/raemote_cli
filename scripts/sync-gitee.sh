@@ -14,6 +14,9 @@
 #   RELEASE_NAME       default: the tag
 #   RELEASE_BODY_FILE  optional markdown body for the Gitee release
 #   PRERELEASE         default: false
+#   TARGET_COMMITISH   default: the tag; pass the commit SHA when the tag has
+#                      not been pushed to Gitee yet (Gitee otherwise fails
+#                      with "创建标签失败" because it cannot resolve the tag)
 #   REPLACE            1 re-uploads assets that are already attached
 set -euo pipefail
 
@@ -25,6 +28,7 @@ repo=${GITEE_REPO:-pppkin/raemote_cli}
 api=${GITEE_API:-https://gitee.com/api/v5}/repos/$repo
 name=${RELEASE_NAME:-$tag}
 prerelease=${PRERELEASE:-false}
+target_commitish=${TARGET_COMMITISH:-$tag}
 replace=${REPLACE:-0}
 
 [ -d "$assets_dir" ] || { echo "error: no such directory: $assets_dir" >&2; exit 1; }
@@ -81,7 +85,7 @@ if [ -z "$release_id" ]; then
     release_id=$(retry api_call POST "$api/releases" \
         --data-urlencode "access_token=$GITEE_TOKEN" \
         --data-urlencode "tag_name=$tag" \
-        --data-urlencode "target_commitish=$tag" \
+        --data-urlencode "target_commitish=$target_commitish" \
         --data-urlencode "name=$name" \
         --data-urlencode "body@$body_file" \
         --data-urlencode "prerelease=$prerelease" \

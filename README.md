@@ -31,8 +31,10 @@ macOS (Apple Silicon, Intel) or Linux (x86_64, arm64 — a Raspberry Pi works):
 curl -fsSL https://github.com/raemote/raemote_cli/raw/main/install.sh | sh
 ```
 
-On networks where GitHub is slow or unreliable, use the Gitee mirror (the
-installer then prefers the Gitee release):
+The installer compares the latest release on GitHub and the Gitee mirror and
+uses the newer tag (Gitee wins ties), so a lagging mirror never pins an old
+version. On networks where GitHub is slow or unreliable, fetch the installer
+from Gitee:
 
 ```sh
 curl -fsSL https://gitee.com/pppkin/raemote_cli/raw/main/install.sh | sh
@@ -429,9 +431,9 @@ raemote stop | start | restart
   holding it can pair. Use `raemote pair --ttl <secs>` to mint a long-lived
   link without editing config.
 - **Webhook and alerts**: `raemote webhook enable` stores a bearer token in
-  `config.toml` (0600, redacted from `config show`/`config get`) and starts the
-  local listener after a daemon restart. `raemote webhook token` is the only
-  command that prints it. Built-in alerts run inside the daemon every 15
+  `config.toml` (0600, redacted from `config show`/`config get`) and restarts a
+  running daemon so the local listener comes up. `raemote webhook token` is the
+  only command that prints it. Built-in alerts run inside the daemon every 15
   minutes when push is enabled; deadline dates are validated when added, and
   corrupt alert state resets safely instead of repeating every check.
 - **Relay security**: the server requires iroh relay protocol v3 by default. A

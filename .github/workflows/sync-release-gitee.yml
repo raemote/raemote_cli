@@ -66,8 +66,13 @@ jobs:
           if [ -z "$tag" ]; then
             tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           fi
+          # Gitee creates the release's tag from target_commitish. Passing the
+          # tag name fails when that tag has not been pushed to Gitee yet
+          # ("创建标签失败：vX.Y.Z"), so resolve the commit SHA instead.
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "mirroring $tag"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "mirroring $tag ($commit)"
 
       - name: Download the release assets
         env:
@@ -84,6 +89,7 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag }}
+          TARGET_COMMITISH: ${{ steps.release.outputs.commit }}
           REPLACE: ${{ inputs.replace && '1' || '0' }}
         run: |
           set -euo pipefail

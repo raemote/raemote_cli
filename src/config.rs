@@ -606,9 +606,10 @@ impl Default for RateLimitConfig {
 /// sshd-over-iroh forwarding settings.
 ///
 /// SSH is opt-in: it requires `enabled` and a per-device SSH grant (set on a
-/// pairing link or via `raemote devices access`). App port scopes do not
-/// restrict SSH (see `docs/threat-model.md`). These keys describe the
-/// *server-side* sshd; the client side is `raemote ssh` / the iOS SSH Shell.
+/// pairing link or via `raemote devices access`). App port scopes and SSH are
+/// separate grants and neither widens the other (see `docs/threat-model.md`).
+/// These keys describe the *server-side* sshd; the client side is
+/// `raemote ssh` / the iOS SSH Shell.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshdConfig {
     /// Whether paired devices may open an SSH session.
@@ -1346,7 +1347,8 @@ max = 1000
 
 [sshd]
 # Off by default. SSH access is granted per paired device (`raemote pair --ssh`,
-# `raemote devices access <id> --ssh on`). Set port if sshd listens elsewhere.
+# `raemote devices access <id> --ssh` / `--no-ssh`). Set port if sshd listens
+# elsewhere.
 enabled = false
 port = 22
 

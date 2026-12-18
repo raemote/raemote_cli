@@ -1,8 +1,9 @@
 # Releasing
 
 Releases are built by GitHub Actions on `v*` tags and attached to a GitHub
-Release. `install.sh` resolves the latest release from Gitee first, then
-GitHub.
+Release. `install.sh` and `raemote update` compare the latest release on Gitee
+and GitHub and use the newest tag (Gitee wins ties), because the Gitee mirror
+can lag when its sync job fails.
 
 ## Asset contract
 
@@ -103,9 +104,11 @@ those as release assets.
 
 ## Installer resolution order
 
-1. Gitee (`pppkin/raemote_cli`) via its releases API.
-2. GitHub (`raemote/raemote_cli`) via
-   `releases/latest/download/<asset>`.
+1. Query the latest release tag from Gitee (`pppkin/raemote_cli`) and GitHub
+   (`raemote/raemote_cli`).
+2. Use the newer tag; on equal tags prefer Gitee. If one lookup fails, use the
+   other. Assets download from `releases/download/<tag>/<asset>` (or GitHub's
+   `releases/latest/download/<asset>` when neither lookup worked).
 
 Override with `--source gitee|github`, `--tag <tag>`, or `--base-url <url>`.
 

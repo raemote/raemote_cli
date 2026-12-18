@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://github.com/raemote/raemote_cli/raw/main/install.sh | sh
 #
-# Downloads the latest release (Gitee, falling back to GitHub), verifies its
+# Downloads the latest release (newest of Gitee and GitHub), verifies its
 # SHA-256, installs `raemote` + `raemoted` into ~/.local/bin, installs and
 # starts the background service, and prints the pairing URI.
 #
@@ -303,15 +303,37 @@ run_activation() { # grace inline|detached
 # ---------------------------------------------------------------------------
 # Release resolution (no version pinning: always the latest)
 # ---------------------------------------------------------------------------
+latest_tag() { # release-api-url -> tag_name
+    _json=$(fetch "$1" 2>/dev/null) || return 1
+    _tag=$(printf '%s' "$_json" \
+        | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
+        | head -n1 \
+        | sed 's/.*"\([^"]*\)"$/\1/') || true
+    [ -n "$_tag" ] || return 1
+    printf '%s' "$_tag"
+}
+
+# Exit 0 when release tag $1 is newer than $2 (numeric major.minor.patch).
+version_newer() { # candidate current
+    awk -v a="$1" -v b="$2" '
+        BEGIN {
+            sub(/^v/, "", a); sub(/[-+].*$/, "", a); split(a, x, ".")
+            sub(/^v/, "", b); sub(/[-+].*$/, "", b); split(b, y, ".")
+            for (i = 1; i <= 3; i++) {
+                xi = x[i] + 0; yi = y[i] + 0
+                if (xi > yi) exit 0
+                if (xi < yi) exit 1
+            }
+            exit 1
+        }
+    '
+}
+
 gitee_base() {
-    _tag="$TAG"
-    if [ -z "$_tag" ]; then
-        _json=$(fetch "https://gitee.com/api/v5/repos/$GITEE_REPO/releases/latest" 2>/dev/null) || return 1
-        _tag=$(printf '%s' "$_json" \
-            | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
-            | head -n1 \
-            | sed 's/.*"\([^"]*\)"$/\1/') || true
-        [ -n "$_tag" ] || return 1
+    if [ -n "$TAG" ]; then
+        _tag="$TAG"
+    else
+        _tag=$(latest_tag "https://gitee.com/api/v5/repos/$GITEE_REPO/releases/latest") || return 1
     fi
     printf 'https://gitee.com/%s/releases/download/%s' "$GITEE_REPO" "$_tag"
 }
@@ -325,6 +347,31 @@ github_base() {
     fi
 }
 
+# Pick the newest release across both mirrors. Gitee is a mirror and can lag
+# behind GitHub when its sync job fails; on equal tags prefer Gitee (faster
+# downloads for users who reach it).
+auto_base() {
+    if [ -n "$TAG" ]; then
+        gitee_base
+        return
+    fi
+    _gitee_tag=$(latest_tag "https://gitee.com/api/v5/repos/$GITEE_REPO/releases/latest" 2>/dev/null) || _gitee_tag=""
+    _github_tag=$(latest_tag "https://api.github.com/repos/$GITHUB_REPO/releases/latest" 2>/dev/null) || _github_tag=""
+    if [ -n "$_gitee_tag" ] && [ -n "$_github_tag" ]; then
+        if version_newer "$_github_tag" "$_gitee_tag"; then
+            printf 'https://github.com/%s/releases/download/%s' "$GITHUB_REPO" "$_github_tag"
+        else
+            printf 'https://gitee.com/%s/releases/download/%s' "$GITEE_REPO" "$_gitee_tag"
+        fi
+    elif [ -n "$_gitee_tag" ]; then
+        printf 'https://gitee.com/%s/releases/download/%s' "$GITEE_REPO" "$_gitee_tag"
+    elif [ -n "$_github_tag" ]; then
+        printf 'https://github.com/%s/releases/download/%s' "$GITHUB_REPO" "$_github_tag"
+    else
+        return 1
+    fi
+}
+
 resolve_base() {
     if [ -n "$BASE_URL_OVERRIDE" ]; then
         BASE_URL="$BASE_URL_OVERRIDE"
@@ -334,10 +381,8 @@ resolve_base() {
         gitee)  BASE_URL=$(gitee_base) || die "could not find a release on Gitee ($GITEE_REPO)" ;;
         github) BASE_URL=$(github_base) ;;
         auto)
-            if BASE_URL=$(gitee_base); then
-                :
-            else
-                log "Gitee release lookup failed; falling back to GitHub"
+            if ! BASE_URL=$(auto_base); then
+                log "Release lookup failed on Gitee and GitHub; trying GitHub latest"
                 BASE_URL=$(github_base)
             fi
             ;;

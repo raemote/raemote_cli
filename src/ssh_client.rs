@@ -76,7 +76,22 @@ pub async fn run(target: &str, proxy: bool) -> Result<()> {
     if proxy {
         // Its stdout is the SSH byte stream, so it must stay free of any
         // diagnostics; an outer `ssh`'s ConnectTimeout covers this phase.
-        return proxy_stdio(&conn).await;
+        return match proxy_stdio(&conn).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // A refusal can arrive just after the 200 ms look above, in
+                // which case the stream read only reports a generic close.
+                // Surface the server's real close reason instead.
+                if let Some(reason) = conn.close_reason() {
+                    Err(anyhow::anyhow!(
+                        "SSH session refused by {}: {reason}",
+                        node.fmt_short()
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
+        };
     }
 
     report_path(&conn);

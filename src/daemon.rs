@@ -458,13 +458,12 @@ impl IpcHandler for DaemonState {
                     Ok(origin) => origin,
                     Err(err) => return Response::Error(err.to_string()),
                 };
-                let expires_at_unix = ttl_secs.map(|secs| unix_now().saturating_add(secs));
                 let app = ExposedApp {
                     name: name.clone(),
                     origin,
                     title,
                     icon,
-                    expires_at_unix,
+                    expires_at_unix: None,
                 };
                 {
                     let mut store = self.exposed.write().expect("exposed poisoned");
@@ -474,7 +473,18 @@ impl IpcHandler for DaemonState {
                         store.push(app);
                     }
                 }
-                self.discovery.refresh(DISCOVER_NOW_TIMEOUT).await;
+                self.discovery.rebuild(DISCOVER_NOW_TIMEOUT).await;
+                // Start the TTL after the catalog is updated so a slow scan
+                // cannot eat a short --ttl before the entry becomes visible.
+                if let Some(secs) = ttl_secs {
+                    let expires_at_unix = unix_now().saturating_add(secs);
+                    let mut store = self.exposed.write().expect("exposed poisoned");
+                    if let Some(existing) = store.iter_mut().find(|a| a.name == name) {
+                        existing.expires_at_unix = Some(expires_at_unix);
+                    }
+                    drop(store);
+                    self.discovery.wake();
+                }
                 Response::Ok
             }
             Request::Unexpose { name } => {
@@ -500,7 +510,7 @@ impl IpcHandler for DaemonState {
                         format!("no exposed app named '{name}'")
                     });
                 }
-                self.discovery.refresh(DISCOVER_NOW_TIMEOUT).await;
+                self.discovery.rebuild(DISCOVER_NOW_TIMEOUT).await;
                 Response::Ok
             }
             Request::DiscoverReport => {
@@ -517,6 +527,12 @@ impl IpcHandler for DaemonState {
             }
             Request::Shutdown => {
                 tracing::info!("IPC shutdown requested");
+                // Several background tasks (discovery, alerts, push refresh,
+                // watchdog, webhook) wait on this same Notify. notify_one can
+                // wake any one of them and leave the daemon running, so wake
+                // every current waiter and leave a permit for the main task if
+                // it has not polled yet.
+                self.shutdown.notify_waiters();
                 self.shutdown.notify_one();
                 Response::Ok
             }
@@ -666,6 +682,7 @@ pub async fn run() -> Result<()> {
     let catalog = Arc::new(RwLock::new(initial_catalog));
     let discovery = DiscoveryHandle {
         trigger: Arc::new(Notify::new()),
+        rebuild_trigger: Arc::new(Notify::new()),
         generation: Arc::new(AtomicU64::new(0)),
     };
     let active_connections = Arc::new(AtomicUsize::new(0));
@@ -837,6 +854,7 @@ pub async fn run() -> Result<()> {
         config.clone(),
         catalog.clone(),
         discovery.trigger.clone(),
+        discovery.rebuild_trigger.clone(),
         shutdown.clone(),
         discovery.generation.clone(),
         last_scan.clone(),

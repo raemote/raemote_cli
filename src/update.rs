@@ -98,21 +98,55 @@ pub async fn fetch_latest_version(source: &str) -> Result<(String, &'static str)
         return Ok((version, "override"));
     }
 
-    let sources: &[(&str, &'static str)] = match source {
-        "gitee" => &[(GITEE_RELEASE_API, "gitee")],
-        "github" => &[(GITHUB_RELEASE_API, "github")],
-        "auto" => &[(GITEE_RELEASE_API, "gitee"), (GITHUB_RELEASE_API, "github")],
-        other => anyhow::bail!("invalid update source '{other}' (expected auto|gitee|github)"),
-    };
-
-    for (url, name) in sources {
-        if let Some(body) = http_get(url, REQUEST_TIMEOUT).await
-            && let Some(version) = parse_release_json(&body)
-        {
-            return Ok((version, name));
+    match source {
+        "gitee" | "github" => {
+            let (url, name) = if source == "gitee" {
+                (GITEE_RELEASE_API, "gitee")
+            } else {
+                (GITHUB_RELEASE_API, "github")
+            };
+            if let Some(body) = http_get(url, REQUEST_TIMEOUT).await
+                && let Some(version) = parse_release_json(&body)
+            {
+                return Ok((version, name));
+            }
         }
+        "auto" => {
+            // Gitee is a mirror and can lag behind GitHub when its sync job
+            // fails, so compare both answers instead of trusting the first one.
+            let mut candidates = Vec::new();
+            for (url, name) in [(GITEE_RELEASE_API, "gitee"), (GITHUB_RELEASE_API, "github")] {
+                if let Some(body) = http_get(url, REQUEST_TIMEOUT).await
+                    && let Some(version) = parse_release_json(&body)
+                {
+                    candidates.push((version, name));
+                }
+            }
+            if let Some(found) = newest_release(candidates) {
+                return Ok(found);
+            }
+        }
+        other => anyhow::bail!("invalid update source '{other}' (expected auto|gitee|github)"),
     }
     anyhow::bail!("could not reach the Gitee or GitHub release API")
+}
+
+/// Choose the highest parseable release from the sources that answered.
+/// Ties keep the earlier source (Gitee, the faster mirror, is listed first).
+fn newest_release(candidates: Vec<(String, &'static str)>) -> Option<(String, &'static str)> {
+    let mut best: Option<((u64, u64, u64), String, &'static str)> = None;
+    for (version, source) in candidates {
+        let Some(parsed) = parse_version(&version) else {
+            continue;
+        };
+        if let Some((current, _, _)) = &best
+            && parsed <= *current
+        {
+            continue;
+        }
+        best = Some((parsed, version, source));
+    }
+    best.map(|(_, version, source)| (version, source))
 }
 
 /// Extract `tag_name` from a release API response.
@@ -387,6 +421,23 @@ mod tests {
         assert!(!is_newer("0.4.1", "0.4.1"));
         assert!(!is_newer("0.5.0-rc1", "0.5.0"));
         assert!(!is_newer("not-a-version", "0.4.1"));
+    }
+
+    #[test]
+    fn auto_source_prefers_the_newest_answer() {
+        let picked = newest_release(vec![
+            ("0.4.2".to_string(), "gitee"),
+            ("0.5.0".to_string(), "github"),
+        ])
+        .unwrap();
+        assert_eq!(picked, ("0.5.0".to_string(), "github"));
+        let tie = newest_release(vec![
+            ("0.5.0".to_string(), "gitee"),
+            ("v0.5.0".to_string(), "github"),
+        ])
+        .unwrap();
+        assert_eq!(tie, ("0.5.0".to_string(), "gitee"));
+        assert_eq!(newest_release(vec![("garbage".to_string(), "gitee")]), None);
     }
 
     #[test]

@@ -158,7 +158,9 @@ impl LimiterRegistry {
 pub struct DiscoveryHandle {
     /// Signalled to request an immediate scan.
     pub trigger: Arc<Notify>,
-    /// Bumped after each scan; used to wait for one to finish.
+    /// Signalled to rebuild the catalog without a network scan.
+    pub rebuild_trigger: Arc<Notify>,
+    /// Bumped after each scan or rebuild; used to wait for one to finish.
     pub generation: Arc<AtomicU64>,
 }
 
@@ -167,8 +169,24 @@ impl DiscoveryHandle {
     /// generation is read before notifying, so a scan already in flight that
     /// finishes counts as completion too.
     pub async fn refresh(&self, timeout: Duration) {
+        self.wait_for(timeout, &self.trigger).await;
+    }
+
+    /// Rebuild the catalog from cached discovery plus the current runtime
+    /// exposed apps, without probing listeners again.
+    pub async fn rebuild(&self, timeout: Duration) {
+        self.wait_for(timeout, &self.rebuild_trigger).await;
+    }
+
+    /// Ask the engine to recompute its timers and rebuild the catalog soon
+    /// (without waiting for it).
+    pub fn wake(&self) {
+        self.rebuild_trigger.notify_one();
+    }
+
+    async fn wait_for(&self, timeout: Duration, trigger: &Notify) {
         let before = self.generation.load(Ordering::Relaxed);
-        self.trigger.notify_one();
+        trigger.notify_one();
         let deadline = tokio::time::Instant::now() + timeout;
         while self.generation.load(Ordering::Relaxed) == before
             && tokio::time::Instant::now() < deadline
@@ -1748,6 +1766,7 @@ mod tests {
     async fn discovery_handle_refresh_waits_for_the_generated_scan() {
         let handle = DiscoveryHandle {
             trigger: Arc::new(Notify::new()),
+            rebuild_trigger: Arc::new(Notify::new()),
             generation: Arc::new(AtomicU64::new(0)),
         };
         let trigger = handle.trigger.clone();

@@ -166,6 +166,11 @@ impl ProtocolHandler for SshHandler {
             ),
         }
         let _ = upstream.shutdown().await;
+        // The stream's FIN is queued, but dropping the `Connection` right away
+        // sends CONNECTION_CLOSE and can make the peer see "connection lost"
+        // before it drains the final bytes (e.g. `raemote ssh --proxy` exiting
+        // after EOF). Give the client a brief grace period to close cleanly.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), connection.closed()).await;
         Ok(())
     }
 }

@@ -306,7 +306,10 @@ impl PushError {
             "quota_exceeded" => PushErrorKind::QuotaExceeded,
             "device_gone" => PushErrorKind::DeviceGone,
             "payload_too_large" => PushErrorKind::PayloadTooLarge,
-            "relay_timeout" | "relay_unreachable" | "relay_read_error" | "invalid_response"
+            "relay_timeout"
+            | "relay_unreachable"
+            | "relay_read_error"
+            | "invalid_response"
             | "push_not_configured" => PushErrorKind::Relay,
             _ => PushErrorKind::Invalid,
         };
@@ -460,10 +463,12 @@ impl PushService {
         node: EndpointId,
         request: RegisterRequest,
     ) -> std::result::Result<PushRegistrationView, PushError> {
-        let client = self
-            .client()
-            .map_err(PushError::relay)?
-            .ok_or_else(|| PushError::new(PushErrorKind::Disabled, "push is disabled (set push.enabled = true)"))?;
+        let client = self.client().map_err(PushError::relay)?.ok_or_else(|| {
+            PushError::new(
+                PushErrorKind::Disabled,
+                "push is disabled (set push.enabled = true)",
+            )
+        })?;
         validate_key_id(&request.key_id).map_err(invalid_error)?;
         decode_key(&request.key).map_err(invalid_error)?;
         validate_topic(&request.topic)?;
@@ -531,23 +536,17 @@ impl PushService {
 
     /// Today's notification quota usage for this server's account.
     pub async fn usage(&self) -> std::result::Result<Usage, PushError> {
-        let client = self
-            .client()
-            .map_err(PushError::relay)?
-            .ok_or_else(|| {
-                PushError::new(
-                    PushErrorKind::Disabled,
-                    "push is disabled (set push.enabled = true)",
-                )
-            })?;
+        let client = self.client().map_err(PushError::relay)?.ok_or_else(|| {
+            PushError::new(
+                PushErrorKind::Disabled,
+                "push is disabled (set push.enabled = true)",
+            )
+        })?;
         client.usage().await.map_err(PushError::relay)
     }
 
     /// Public view of one device's registration.
-    pub fn view(
-        &self,
-        node: EndpointId,
-    ) -> std::result::Result<PushRegistrationView, PushError> {
+    pub fn view(&self, node: EndpointId) -> std::result::Result<PushRegistrationView, PushError> {
         let registration = self.registry.load(node).map_err(invalid_anyhow)?;
         Ok(self.view_for(node, registration))
     }
@@ -797,10 +796,12 @@ impl PushService {
         if request.dry_run {
             return Ok(outcome);
         }
-        let client = self
-            .client()
-            .map_err(PushError::relay)?
-            .ok_or_else(|| PushError::new(PushErrorKind::Disabled, "push is disabled (set push.enabled = true)"))?;
+        let client = self.client().map_err(PushError::relay)?.ok_or_else(|| {
+            PushError::new(
+                PushErrorKind::Disabled,
+                "push is disabled (set push.enabled = true)",
+            )
+        })?;
         match client.push(&envelope).await {
             Ok(receipt) => {
                 outcome.apns_id = receipt.apns_id;
@@ -824,11 +825,7 @@ impl PushService {
 
     /// Encrypt and (unless `dry_run`) notify every authorized device that has
     /// a local push registration. Unregistered or revoked devices are skipped.
-    pub async fn notify_all(
-        &self,
-        auth: &AuthState,
-        request: NotifyAllRequest,
-    ) -> FanoutOutcome {
+    pub async fn notify_all(&self, auth: &AuthState, request: NotifyAllRequest) -> FanoutOutcome {
         let names: std::collections::HashMap<EndpointId, String> = auth
             .device_infos()
             .into_iter()
