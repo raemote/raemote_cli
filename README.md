@@ -358,11 +358,14 @@ and the last refresh error. The relay enforces quota on every request; the
 local snapshot is diagnostic only. The iOS app offers **Raemote Pro** (more
 daily notifications and more devices/servers); self-hosted operators set plans
 through the relay's admin API or the hosted entitlement service. The limits are
-data, not hard-coded: free = 50 pushes/day, 2 devices, 1 server; pro = 5000
+data, not hard-coded: free = 500 pushes/day, 5 devices, 3 servers; pro = 5000
 pushes/day, 10 devices, 10 servers (`raemote_push_relay/worker/src/plan-policy.json`).
+A normal homelab fits in the free tier; Pro adds headroom.
 
 Push is separate from SSH and app access: core tunnelling, SSH, and encryption
-stay free; the paid plan only raises push/device/server limits.
+stay free; the paid plan only raises push/device/server limits. Managed-relay
+reliability and custom origins are future paid value once they ship, not part
+of Pro today.
 
 ## Commands
 
