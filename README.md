@@ -6,9 +6,10 @@
 
 Use the web apps running on your computer — from your phone, laptop, anywhere.
 
-`raemoted` is a small server daemon you run on your own machine. It finds the web apps
-already running there (Jellyfin, Home Assistant, a dev server — anything on
-`http://localhost`) and makes them reachable from two clients that ship with it:
+`raemoted` is a small server daemon you run on your own machine. It finds the web UIs
+already running there — dashboards, admin panels, dev servers, anything on
+`http://localhost` (apps with native clients like Jellyfin or Home Assistant work
+too) — and makes them reachable from two clients that ship with it:
 the **Raemote iOS app** and **`raemote connect`**, a browser client that serves
 the same apps from any computer. No account, no VPN, no port forwarding: the
 connection is end-to-end encrypted and goes direct when it can, otherwise

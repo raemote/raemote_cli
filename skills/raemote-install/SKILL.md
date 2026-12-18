@@ -1,6 +1,6 @@
 ---
 name: raemote-install
-description: Set up the Raemote server on this machine so the user can reach local web apps from their phone. Use when the user asks to install/set up Raemote, expose local apps (Jellyfin, Home Assistant, a dev server, …) to their phone, or needs a raemote:// pairing link.
+description: Set up the Raemote server on this machine so the user can reach local web apps from their phone. Use when the user asks to install/set up Raemote, expose local apps (dashboards, admin panels, dev servers, or native-app web UIs like Jellyfin/Home Assistant) to their phone, or needs a raemote:// pairing link.
 ---
 
 # Raemote server install
