@@ -53,20 +53,6 @@ While an update is waiting, `raemote status` shows both versions and
 
 Other installation paths:
 
-- **Docker (Linux)** — the release workflow builds a multi-arch image
-  (`linux/amd64`, `linux/arm64`) at `ghcr.io/raemote/raemote`; until the next
-  tagged release publishes it, build locally with `docker compose up --build`.
-  State lives in the `/data` volume. Use `network_mode: host` so the daemon can
-  see apps on the host's loopback:
-
-  ```sh
-  docker compose up -d
-  docker compose exec raemote raemote pair
-  ```
-
-  Compose file and build: [`docker-compose.yml`](docker-compose.yml),
-  [`Dockerfile`](Dockerfile). Docker Desktop on macOS/Windows does not share the
-  host loopback, so use the native installer there.
 - **Homebrew** — `brew install raemote/tap/raemote` once the tap is published;
   the release workflow updates `raemote/homebrew-tap` when
   `HOMEBREW_TAP_TOKEN` is configured (`scripts/homebrew-formula.sh` generates

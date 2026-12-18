@@ -19,9 +19,6 @@ raemote_<version>_arm64.deb
 checksums.txt
 ```
 
-The workflow also builds and pushes a multi-arch image to
-`ghcr.io/raemote/raemote:{latest,v<version>}`.
-
 Each tarball contains `raemote` and `raemoted` at the archive root. Asset names
 omit the version so `releases/latest/download/<asset>` works.
 
@@ -84,9 +81,6 @@ secrets are absent.
   and a `HOMEBREW_TAP_TOKEN` secret (fine-grained PAT with contents write on
   that repo). On each tag the workflow regenerates `Formula/raemote.rb` from
   `checksums.txt` and pushes it. Without the token the tap step is skipped.
-- **Docker image** — uses the workflow's `GITHUB_TOKEN`; no extra secret.
-  The package must allow writes from this repository (GHCR permissions are set
-  in the workflow).
 - **Linux packages** — `.deb` files are built on the Linux matrix runners and
   attached to the release automatically.
 
