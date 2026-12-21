@@ -232,9 +232,15 @@ self-hosted; it is not required to build or run `raemote_cli`.
 
 **With the hosted service (the official iOS app).** Open a paired server in the
 app, choose **Notifications**, and turn it on. The app creates an invisible
-Raemote account, obtains a server-scoped credential from the entitlement
-service, installs it into `raemoted` over the authenticated iroh channel, and
-registers the phone's APNs token. No server configuration is needed.
+Raemote account (synced across the same Apple ID's iPhone/iPad via iCloud
+Keychain when available), obtains a server-scoped credential from the
+entitlement service, installs it into `raemoted` over the authenticated iroh
+channel, and registers the phone's APNs token. No server configuration is
+needed. Several Raemote accounts can enable notifications on the same server:
+`raemoted` stores one credential per account in `~/.raemote/push/credentials.json`
+(0600) and uses the credential of the account that enrolled each phone, so
+own devices share a plan while family members keep their own accounts and
+quotas.
 
 **With a self-hosted relay.** Start the public relay or its mock mode from its
 README, issue a server credential through the relay's admin API, then point the

@@ -19,7 +19,9 @@ Under `~/.raemote/`:
 - `authorized_nodes` and `device_scopes` — paired device identities and their
   app access;
 - `config.toml` — settings, including an optional push relay token and server
-  credential when push is enabled;
+  credential when push is enabled (the primary account);
+- `push/credentials.json` — additional per-account server credentials installed
+  by paired phones, plus each phone's credential association;
 - logs and update-check cache.
 
 These stay on your machine.
@@ -35,7 +37,8 @@ In the app's container and Keychain:
 - optional SSH keys in the Keychain, and recent SSH destinations;
 - optional push settings and notification encryption keys;
 - if you use push or a subscription, an anonymous account id and verifier in
-  the Keychain.
+  the Keychain (synced via iCloud Keychain across devices on the same Apple ID
+  when available, otherwise device-only).
 
 ## Optional push notifications
 

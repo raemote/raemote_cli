@@ -11,7 +11,9 @@ model.
 - Local web applications reachable through the daemon
 - Configuration (`~/.raemote/config.toml`), including an optional push server
   credential and optional local webhook bearer token
-- Optional push material: per-device notification keys and APNs tokens
+- Optional push material: per-device notification keys and APNs tokens,
+  plus the per-account server credentials installed by paired phones
+  (`~/.raemote/push/credentials.json`, mode `0600`)
 - Alert deduplication state (`~/.raemote/alerts-state.json`)
 
 ## Actors
@@ -50,9 +52,11 @@ SSH is not implemented by Raemote: it carries bytes to the machine's own
 
 ## Push requests
 
-`raemoted` authenticates each push to the relay with its server bearer token
-plus an Ed25519 signature over the method, path, timestamp, nonce, and exact
-body. The payload (title, body, tap target) is encrypted end to end with a
+`raemoted` authenticates each push to the relay with the server bearer token of
+the account that enrolled that phone, plus an Ed25519 signature over the
+method, path, timestamp, nonce, and exact body. A server node can hold one
+credential per account; each credential remains scoped to its own account,
+plan, devices, and quota. The payload (title, body, tap target) is encrypted end to end with a
 per-device AES-256-GCM key; the relay receives only routing metadata and
 ciphertext. The relay stores APNs tokens encrypted at rest and binds each server
 token to one account and iroh node. Plan snapshots come only from the operator

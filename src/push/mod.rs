@@ -5,6 +5,7 @@
 //! local fallback.
 
 pub mod client;
+pub mod credentials;
 pub mod envelope;
 pub mod registry;
 
@@ -21,6 +22,7 @@ use crate::catalog::Catalog;
 use crate::config::Config;
 
 use self::client::{Entitlement, RelayClient, RelayError, Usage};
+use self::credentials::{PushCredentialsStore, ServerCredential};
 use self::envelope::{
     DEFAULT_TTL_SECS, Envelope, EnvelopeAad, MAX_APNS_PAYLOAD_BYTES, MAX_TTL_SECS, MIN_TTL_SECS,
     NotifyTarget, Plaintext, PushEnvironment, b64_decode, b64_encode, decode_key,
@@ -349,6 +351,7 @@ pub struct PushService {
     config: Arc<RwLock<Config>>,
     catalog: Arc<RwLock<Catalog>>,
     registry: PushRegistry,
+    credentials: PushCredentialsStore,
     secret: SecretKey,
     node_id: EndpointId,
     last_error: Arc<RwLock<Option<String>>>,
@@ -390,10 +393,12 @@ impl PushService {
         node_id: EndpointId,
         registry: PushRegistry,
     ) -> Self {
+        let credentials = PushCredentialsStore::new(registry.dir().join("credentials.json"));
         Self {
             config,
             catalog,
             registry,
+            credentials,
             secret,
             node_id,
             last_error: Arc::new(RwLock::new(None)),
@@ -425,7 +430,7 @@ impl PushService {
         }
     }
 
-    /// Build a relay client from the current config.
+    /// Build a relay client from the primary (config) credential.
     pub fn client(&self) -> Result<Option<RelayClient>, RelayError> {
         let (enabled, relay_url, token, timeout, allow_insecure) = {
             let cfg = self.config.read().expect("config poisoned");
@@ -457,18 +462,75 @@ impl PushService {
         })
     }
 
+    /// Build a relay client for one phone: use the credential installed by
+    /// that phone's account, falling back to the primary config credential
+    /// for legacy/self-hosted single-credential setups.
+    fn client_for_node(&self, node: EndpointId) -> Result<Option<RelayClient>, RelayError> {
+        let credential = self
+            .credentials
+            .credential_for(node)
+            .map_err(|err| RelayError {
+                status: None,
+                code: "push_credentials_invalid".into(),
+                message: err.to_string(),
+                retry_after: None,
+            })?;
+        let Some(credential) = credential else {
+            return self.client();
+        };
+        let (enabled, timeout, allow_insecure) = {
+            let cfg = self.config.read().expect("config poisoned");
+            (
+                cfg.push.enabled,
+                cfg.push.request_timeout_secs,
+                cfg.push.allow_insecure_loopback,
+            )
+        };
+        if !enabled {
+            return Ok(None);
+        }
+        RelayClient::new(
+            &credential.relay_url,
+            &credential.server_token,
+            Duration::from_secs(timeout),
+            allow_insecure,
+            self.secret.clone(),
+            self.node_id,
+        )
+        .map(Some)
+        .map_err(|err| RelayError {
+            status: None,
+            code: "push_not_configured".into(),
+            message: err.to_string(),
+            retry_after: None,
+        })
+    }
+
+    /// Store a server credential installed by one paired phone and associate
+    /// that phone with it.
+    pub fn remember_credential(
+        &self,
+        node: EndpointId,
+        credential: ServerCredential,
+    ) -> Result<()> {
+        self.credentials.remember(node, credential)
+    }
+
     /// Register or replace one device's APNs token and key.
     pub async fn register(
         &self,
         node: EndpointId,
         request: RegisterRequest,
     ) -> std::result::Result<PushRegistrationView, PushError> {
-        let client = self.client().map_err(PushError::relay)?.ok_or_else(|| {
-            PushError::new(
-                PushErrorKind::Disabled,
-                "push is disabled (set push.enabled = true)",
-            )
-        })?;
+        let client = self
+            .client_for_node(node)
+            .map_err(PushError::relay)?
+            .ok_or_else(|| {
+                PushError::new(
+                    PushErrorKind::Disabled,
+                    "push is disabled (set push.enabled = true)",
+                )
+            })?;
         validate_key_id(&request.key_id).map_err(invalid_error)?;
         decode_key(&request.key).map_err(invalid_error)?;
         validate_topic(&request.topic)?;
@@ -517,13 +579,14 @@ impl PushService {
         };
         let mut warning = None;
         let mut relay_notified = false;
-        if let Ok(Some(client)) = self.client() {
+        if let Ok(Some(client)) = self.client_for_node(node) {
             match client.delete_device(&registration.device_id).await {
                 Ok(()) => relay_notified = true,
                 Err(err) => warning = Some(err.to_string()),
             }
         }
         let removed = self.registry.remove(node).map_err(invalid_anyhow)?;
+        let _ = self.credentials.forget_device(node);
         if let Some(warning) = &warning {
             self.record_error(warning.clone());
         }
@@ -534,14 +597,17 @@ impl PushService {
         })
     }
 
-    /// Today's notification quota usage for this server's account.
-    pub async fn usage(&self) -> std::result::Result<Usage, PushError> {
-        let client = self.client().map_err(PushError::relay)?.ok_or_else(|| {
-            PushError::new(
-                PushErrorKind::Disabled,
-                "push is disabled (set push.enabled = true)",
-            )
-        })?;
+    /// Today's notification quota usage for the calling phone's account.
+    pub async fn usage(&self, node: EndpointId) -> std::result::Result<Usage, PushError> {
+        let client = self
+            .client_for_node(node)
+            .map_err(PushError::relay)?
+            .ok_or_else(|| {
+                PushError::new(
+                    PushErrorKind::Disabled,
+                    "push is disabled (set push.enabled = true)",
+                )
+            })?;
         client.usage().await.map_err(PushError::relay)
     }
 
@@ -553,13 +619,27 @@ impl PushService {
 
     fn view_for(
         &self,
-        _node: EndpointId,
+        node: EndpointId,
         registration: Option<PushRegistration>,
     ) -> PushRegistrationView {
-        let (enabled, relay_url) = {
+        let enabled = {
             let cfg = self.config.read().expect("config poisoned");
-            (cfg.push.enabled, cfg.push.relay_url.clone())
+            cfg.push.enabled
         };
+        let relay_url = self
+            .credentials
+            .credential_for(node)
+            .ok()
+            .flatten()
+            .map(|credential| credential.relay_url)
+            .unwrap_or_else(|| {
+                self.config
+                    .read()
+                    .expect("config poisoned")
+                    .push
+                    .relay_url
+                    .clone()
+            });
         match registration {
             Some(registration) => {
                 let key_id = registration.current_key().map(|k| k.key_id.clone());
@@ -796,12 +876,15 @@ impl PushService {
         if request.dry_run {
             return Ok(outcome);
         }
-        let client = self.client().map_err(PushError::relay)?.ok_or_else(|| {
-            PushError::new(
-                PushErrorKind::Disabled,
-                "push is disabled (set push.enabled = true)",
-            )
-        })?;
+        let client = self
+            .client_for_node(request.node)
+            .map_err(PushError::relay)?
+            .ok_or_else(|| {
+                PushError::new(
+                    PushErrorKind::Disabled,
+                    "push is disabled (set push.enabled = true)",
+                )
+            })?;
         match client.push(&envelope).await {
             Ok(receipt) => {
                 outcome.apns_id = receipt.apns_id;
@@ -946,6 +1029,7 @@ impl Clone for PushService {
             config: self.config.clone(),
             catalog: self.catalog.clone(),
             registry: self.registry.clone(),
+            credentials: self.credentials.clone(),
             secret: self.secret.clone(),
             node_id: self.node_id,
             last_error: self.last_error.clone(),
@@ -1430,5 +1514,154 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert_ne!(bodies[0]["device_id"], bodies[1]["device_id"]);
         assert_ne!(bodies[0]["ct"], bodies[1]["ct"]);
+    }
+
+    #[tokio::test]
+    async fn notify_all_uses_each_devices_account_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PushRegistry::new(dir.path().join("push"));
+        let auth = AuthState::load(3).unwrap();
+        let node_a = SecretKey::from_bytes(&[31; 32]).public();
+        let node_b = SecretKey::from_bytes(&[32; 32]).public();
+        let token = auth.mint_token(Duration::from_secs(60)).token_hex;
+        assert!(auth.authenticate(node_a, &token).is_allowed());
+        assert!(auth.authenticate(node_b, &token).is_allowed());
+        let device_a = "8b0d6b1e-4a2f-4f5b-9b3e-2a5c1f7d9e31";
+        let device_b = "8b0d6b1e-4a2f-4f5b-9b3e-2a5c1f7d9e32";
+        for (index, (node, device_id)) in [(node_a, device_a), (node_b, device_b)]
+            .into_iter()
+            .enumerate()
+        {
+            let registration = PushRegistration {
+                device_id: device_id.to_string(),
+                environment: PushEnvironment::Development,
+                topic: "top.raemote.connector".into(),
+                keys: vec![PushKey {
+                    key_id: format!("a1b2c3d4e5f6072{index}"),
+                    key: b64_encode(&[11u8 + index as u8; 32]),
+                    created_at: 1_760_000_000,
+                }],
+                updated_at: 1_760_000_000,
+            };
+            registry.save(node, &registration).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (body_start, body_len, headers) = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        let lower = headers.to_ascii_lowercase();
+                        let len = lower
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + len {
+                            break (pos + 4, len, headers);
+                        }
+                    }
+                };
+                let value: serde_json::Value =
+                    serde_json::from_slice(&buf[body_start..body_start + body_len]).unwrap();
+                let id = value["id"].as_str().unwrap().to_string();
+                let auth_header = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("authorization")
+                            .then(|| value.trim().to_string())
+                    })
+                    .unwrap();
+                requests.push((
+                    value["device_id"].as_str().unwrap().to_string(),
+                    auth_header,
+                ));
+                let response = serde_json::json!({
+                    "id": id,
+                    "apns_id": "mock-apns-id",
+                    "remaining": 10
+                });
+                let body = response.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+
+        let mut config = Config::default();
+        config.push.enabled = true;
+        config.push.relay_url = "https://primary.invalid".into();
+        config.push.server_token = "primary-token-012345".into();
+        config.push.server_id = "22222222-2222-4222-8222-222222222222".into();
+        config.push.allow_insecure_loopback = true;
+        let secret = SecretKey::from_bytes(&[33; 32]);
+        let service = PushService::with_registry(
+            Arc::new(RwLock::new(config)),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret.clone(),
+            secret.public(),
+            registry,
+        );
+        service
+            .remember_credential(
+                node_a,
+                ServerCredential {
+                    server_id: "11111111-1111-4111-8111-111111111111".into(),
+                    server_token: "account-a-token-012345".into(),
+                    relay_url: format!("http://{addr}"),
+                },
+            )
+            .unwrap();
+        service
+            .remember_credential(
+                node_b,
+                ServerCredential {
+                    server_id: "33333333-3333-4333-8333-333333333333".into(),
+                    server_token: "account-b-token-012345".into(),
+                    relay_url: format!("http://{addr}"),
+                },
+            )
+            .unwrap();
+
+        let outcome = service
+            .notify_all(
+                &auth,
+                NotifyAllRequest {
+                    title: "Backup".into(),
+                    content: "Done".into(),
+                    target: None,
+                    ttl_secs: None,
+                    collapse: None,
+                    private: false,
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert_eq!(outcome.delivered, 2);
+        assert_eq!(outcome.failed, 0);
+        let requests = relay.await.unwrap();
+        let auth_for = |device_id: &str| {
+            requests
+                .iter()
+                .find(|(id, _)| id == device_id)
+                .map(|(_, header)| header.as_str())
+                .unwrap()
+        };
+        assert_eq!(auth_for(device_a), "Bearer account-a-token-012345");
+        assert_eq!(auth_for(device_b), "Bearer account-b-token-012345");
     }
 }

@@ -35,6 +35,7 @@ use crate::catalog::CatalogApp;
 use crate::config::Config;
 use crate::discovery::model::Origin;
 use crate::iroh_stream::IrohStream;
+use crate::push::credentials::ServerCredential;
 use crate::push::envelope::NotifyTarget;
 use crate::push::{NotifyRequest, PushError, PushErrorKind, PushService, RegisterRequest};
 use crate::tls::LocalConnector;
@@ -529,7 +530,7 @@ async fn handle(
                     Ok(request) => request,
                     Err(response) => return Ok(response),
                 };
-            return Ok(match install_push_credential(&state, request).await {
+            return Ok(match install_push_credential(&state, node, request).await {
                 Ok(view) => json_response(
                     StatusCode::OK,
                     serde_json::to_value(view).unwrap_or_default(),
@@ -582,7 +583,7 @@ async fn handle(
             let Some(push) = state.push.clone() else {
                 return Ok(push_unavailable());
             };
-            return Ok(match push.usage().await {
+            return Ok(match push.usage(node).await {
                 Ok(usage) => json_response(
                     StatusCode::OK,
                     serde_json::to_value(usage).unwrap_or_default(),
@@ -1493,6 +1494,7 @@ fn rewrite_location(value: &str, origin: &Origin) -> String {
 /// for whether the token is valid.
 async fn install_push_credential(
     state: &AppState,
+    node: EndpointId,
     request: crate::push::InstallCredentialRequest,
 ) -> anyhow::Result<crate::push::InstalledCredentialView> {
     use anyhow::{Context, bail};
@@ -1520,19 +1522,44 @@ async fn install_push_credential(
         .map_err(|err| anyhow::anyhow!("{err:#}"))?;
 
     let mut updated = state.config.read().expect("config poisoned").clone();
+    // Keep the config fields as the primary credential for status/entitlement
+    // and legacy single-account installs. A second account's credential lives
+    // in the per-phone credential store and must not overwrite the first.
+    let current_id = updated.push.server_id.trim().to_string();
+    let is_primary = state.push.is_none()
+        || current_id.is_empty()
+        || current_id == server_id
+        || updated.push.server_token.trim().is_empty();
     updated.push.enabled = true;
-    updated.push.relay_url = relay_url.clone();
-    updated.push.server_token = token;
-    updated.push.server_id = server_id.clone();
     updated.push.allow_insecure_loopback = false;
+    if is_primary {
+        updated.push.relay_url = relay_url.clone();
+        updated.push.server_token = token.clone();
+        updated.push.server_id = server_id.clone();
+    } else if updated.push.relay_url.trim().is_empty() {
+        updated.push.relay_url = relay_url.clone();
+    }
     crate::config::validate(&updated).context("validate push credential")?;
+    if let Some(push) = &state.push {
+        push.remember_credential(
+            node,
+            ServerCredential {
+                server_id: server_id.clone(),
+                server_token: token,
+                relay_url: relay_url.clone(),
+            },
+        )
+        .context("save push credential")?;
+    }
     crate::config::save(&updated, path).with_context(|| format!("save {}", path.display()))?;
     {
         let mut config = state.config.write().expect("config poisoned");
         *config = updated;
     }
 
-    if let Some(push) = &state.push {
+    if let Some(push) = &state.push
+        && is_primary
+    {
         let push = push.clone();
         tokio::spawn(async move {
             if let Err(err) = push.refresh_entitlement().await {
@@ -1832,6 +1859,7 @@ mod tests {
 
         let view = install_push_credential(
             &state,
+            test_node_id(),
             crate::push::InstallCredentialRequest {
                 server_id: "22222222-2222-4222-8222-222222222222".into(),
                 server_token: "server-token-at-least-16".into(),
@@ -1851,6 +1879,80 @@ mod tests {
         assert_eq!(
             config.read().unwrap().push.server_token,
             "server-token-at-least-16"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_phone_install_keeps_the_primary_credential_and_maps_each_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let registry = crate::push::registry::PushRegistry::new(dir.path().join("push"));
+        let config = Arc::new(RwLock::new(Config::default()));
+        let secret = iroh::SecretKey::from_bytes(&[7; 32]);
+        let node = secret.public();
+        let push = Arc::new(crate::push::PushService::with_registry(
+            config.clone(),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret,
+            node,
+            registry,
+        ));
+        let state = AppState::new(
+            config.clone(),
+            Arc::new(RwLock::new(Catalog::empty())),
+            node,
+        )
+        .with_config_path(config_path.clone())
+        .with_push(push);
+        let phone_a = iroh::SecretKey::from_bytes(&[41; 32]).public();
+        let phone_b = iroh::SecretKey::from_bytes(&[42; 32]).public();
+        let server_a = "11111111-1111-4111-8111-111111111111";
+        let server_b = "22222222-2222-4222-8222-222222222222";
+
+        install_push_credential(
+            &state,
+            phone_a,
+            crate::push::InstallCredentialRequest {
+                server_id: server_a.into(),
+                server_token: "account-a-token-012345".into(),
+                relay_url: "https://push.example.com".into(),
+            },
+        )
+        .await
+        .unwrap();
+        install_push_credential(
+            &state,
+            phone_b,
+            crate::push::InstallCredentialRequest {
+                server_id: server_b.into(),
+                server_token: "account-b-token-012345".into(),
+                relay_url: "https://push.example.com".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // The first account remains the config-level primary credential.
+        let saved = crate::config::load(&config_path).unwrap();
+        assert_eq!(saved.push.server_id, server_a);
+        assert_eq!(saved.push.server_token, "account-a-token-012345");
+
+        // Both phones and both credentials are stored separately.
+        let file: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("push/credentials.json")).unwrap(),
+        )
+        .unwrap();
+        let devices = file["devices"].as_object().unwrap();
+        assert_eq!(devices.get(&phone_a.to_string()).unwrap(), server_a);
+        assert_eq!(devices.get(&phone_b.to_string()).unwrap(), server_b);
+        let credentials = file["credentials"].as_object().unwrap();
+        assert_eq!(
+            credentials[server_a]["server_token"],
+            "account-a-token-012345"
+        );
+        assert_eq!(
+            credentials[server_b]["server_token"],
+            "account-b-token-012345"
         );
     }
 
@@ -1948,13 +2050,17 @@ mod tests {
             relay_url: "http://127.0.0.1:8787".into(),
         };
         assert!(
-            install_push_credential(&state, request.clone())
+            install_push_credential(&state, test_node_id(), request.clone())
                 .await
                 .is_err()
         );
         request.relay_url = "https://push.example.com".into();
         request.server_token = "short".into();
-        assert!(install_push_credential(&state, request).await.is_err());
+        assert!(
+            install_push_credential(&state, test_node_id(), request)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

@@ -106,7 +106,11 @@ through the server. To send a notification, `raemoted` encrypts the title, body,
 and tap destination with that key, signs the request with its iroh identity, and
 hands it to a push relay. The relay stores encrypted APNs tokens, binds devices,
 enforces daily quotas, and forwards ciphertext to Apple; it never sees the
-notification content.
+notification content. A user's iPhone and iPad share one invisible account
+(via iCloud Keychain when available) and can both register with the server;
+family members with their own Apple ID/account can enroll the same server too.
+`raemoted` keeps one credential per account and routes each phone's push
+through its own account's credential and quota.
 
 You can also produce notifications without writing cron glue: `raemote webhook
 enable` runs a token-protected local HTTP intake (`POST /v1/notify`), and the
