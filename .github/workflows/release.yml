@@ -55,6 +55,14 @@ jobs:
             exit 0
           fi
           set -eu
+          if [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ] || \
+             [ -z "${APPLE_SIGNING_IDENTITY:-}" ] || \
+             [ -z "${APPLE_ID:-}" ] || \
+             [ -z "${APPLE_TEAM_ID:-}" ] || \
+             [ -z "${APPLE_APP_PASSWORD:-}" ]; then
+            echo "Apple signing certificate is configured but notarization secrets are incomplete." >&2
+            exit 1
+          fi
           keychain="$RUNNER_TEMP/build.keychain-db"
           keychain_password="$(openssl rand -hex 24)"
           printf '%s' "$APPLE_CERTIFICATE_P12" | base64 -D > "$RUNNER_TEMP/cert.p12"
@@ -70,9 +78,15 @@ jobs:
             codesign --force --options runtime --timestamp \
               --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" \
               "target/${{ matrix.target }}/release/$bin"
+            codesign --verify --strict --verbose=2 \
+              "target/${{ matrix.target }}/release/$bin"
           done
-          ditto -c -k --keepParent target/${{ matrix.target }}/release \
-            "$RUNNER_TEMP/notarize.zip"
+          notarize_dir="$RUNNER_TEMP/notarize"
+          mkdir -p "$notarize_dir"
+          cp target/${{ matrix.target }}/release/raemote \
+             target/${{ matrix.target }}/release/raemoted \
+             "$notarize_dir/"
+          ditto -c -k --keepParent "$notarize_dir" "$RUNNER_TEMP/notarize.zip"
           xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
             --password "$APPLE_APP_PASSWORD" --wait
