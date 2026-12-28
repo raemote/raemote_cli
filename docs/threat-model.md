@@ -9,10 +9,11 @@ model.
 - Paired device identities (`~/.raemote/authorized_nodes`)
 - Per-device app access scopes (`~/.raemote/device_scopes`)
 - Local web applications reachable through the daemon
-- Configuration (`~/.raemote/config.toml`), including an optional push server
-  credential and optional local webhook bearer token
+- Configuration (`~/.raemote/config.toml`), including the optional local
+  webhook bearer token; push server credentials are not kept here
 - Optional push material: per-device notification keys and APNs tokens,
-  plus the per-account server credentials installed by paired phones
+  plus the per-account server credentials (relay URL, server id, token)
+  installed by paired phones or `raemote push install`
   (`~/.raemote/push/credentials.json`, mode `0600`)
 - Alert deduplication state (`~/.raemote/alerts-state.json`)
 
@@ -60,7 +61,7 @@ plan, devices, and quota. The payload (title, body, tap target) is encrypted end
 per-device AES-256-GCM key; the relay receives only routing metadata and
 ciphertext. The relay stores APNs tokens encrypted at rest and binds each server
 token to one account and iroh node. Plan snapshots come only from the operator
-admin API; a server cannot declare itself Pro.
+admin API; a server cannot raise its own plan or quota.
 
 ## Local webhook and built-in alerts
 
@@ -155,7 +156,7 @@ empty rather than repeating or blocking alerts.
 | Local log disclosure | Logs under `~/.raemote`, rotating and capped |
 | Outbound proxy trust | Optional and explicit; proxies iroh relay/discovery HTTP(S) only |
 | Upstream TLS verification | `raemote expose https://…` verifies against OS roots; `--insecure` is explicit; connections stay on loopback |
-| Push forgery or replay | Server bearer token + Ed25519 signature, timestamp, single-use nonce, node binding |
+| Push forgery or replay | Server bearer token + Ed25519 signature, 60-second timestamp window, node binding; replayed pushes dedupe by message id and other signed routes are idempotent or read-only |
 | Plaintext exposure to relay/APNs | AES-256-GCM per-device envelope; only routing metadata leaves the pair |
 
 ## Assumptions and limitations

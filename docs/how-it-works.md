@@ -10,8 +10,8 @@ and open an app, an SSH session, or a notification target.
 - **The client** — the iOS app, `raemote connect`, or `raemote ssh` — lists those
   apps and opens them (or carries a terminal) over that connection.
 
-No account or cloud service sits in the middle. The optional push and Pro
-services are described below.
+No account or cloud service sits in the middle. The optional push service is
+described below.
 
 ## Pairing
 
@@ -124,8 +124,8 @@ credentials through invisible accounts; it never sees notification content or
 APNs tokens. You can run your own push relay instead — see
 [`raemote_push_relay`](https://github.com/raemote/raemote_push_relay) — and a
 self-hosted deployment does not involve the entitlement service. Core
-tunnelling, SSH, and encryption are free; Raemote Pro raises push, device, and
-server limits.
+tunnelling, SSH, and encryption are free; the relay sets each account's push
+quota and device/server limits.
 
 ## What Raemote does not do
 

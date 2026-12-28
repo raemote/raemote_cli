@@ -142,6 +142,11 @@ enum Commands {
         #[command(subcommand)]
         command: DevicesCommands,
     },
+    /// Install a push relay credential for paired device(s) (self-hosted/local)
+    Push {
+        #[command(subcommand)]
+        command: PushCommands,
+    },
     /// Manage the daemon service
     Service {
         #[command(subcommand)]
@@ -296,6 +301,25 @@ enum DeadlineCommands {
     Remove {
         /// Deadline name
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PushCommands {
+    /// Install a server-scoped relay credential for paired device(s)
+    Install {
+        /// Relay base URL
+        #[arg(long)]
+        relay_url: String,
+        /// Server id issued by the relay admin API
+        #[arg(long)]
+        server_id: String,
+        /// Paired phone: node id, unique prefix, or display name (repeatable)
+        #[arg(long = "device", value_name = "DEVICE", required = true)]
+        device: Vec<String>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -567,6 +591,14 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 cmd_devices_access(&node_id, ports, all, allow_ssh).await
             }
+        },
+        Commands::Push { command } => match command {
+            PushCommands::Install {
+                relay_url,
+                server_id,
+                device,
+                json,
+            } => cmd_push_install(relay_url, server_id, device, json).await,
         },
         Commands::Service { command } => match command {
             ServiceCommands::Install => cmd_service_install(),
@@ -951,43 +983,42 @@ async fn cmd_status(json: bool) -> Result<()> {
             }
             if s.push_enabled {
                 println!(
-                    "push       : enabled via {} ({} registered device(s){})",
-                    s.push_relay_url,
-                    s.push_registered_count,
-                    if s.push_token_set {
-                        ""
-                    } else {
-                        ", token missing"
-                    }
+                    "push       : enabled ({} credential(s), {} registered device(s))",
+                    s.push_credentials.len(),
+                    s.push_registered_count
                 );
-                match &s.push_entitlement {
-                    Some(snapshot) => {
-                        let valid_until = snapshot
-                            .entitlement
-                            .valid_until
-                            .map(|end| format!(", valid until {end}"))
-                            .unwrap_or_default();
-                        println!(
-                            "push plan  : {} / {}{} (up to {}/day)",
-                            snapshot.entitlement.plan,
-                            snapshot.entitlement.status,
-                            valid_until,
-                            snapshot.entitlement.limits.push_per_day
-                        );
-                    }
-                    None => {
-                        println!(
-                            "push plan  : unknown (waiting for the entitlement refresh{})",
-                            if s.push_server_id.is_empty() {
-                                "; push.server_id is unset"
-                            } else {
-                                ""
-                            }
-                        );
-                    }
+                if s.push_credentials.is_empty() {
+                    println!(
+                        "push relay : no credential installed (enable notifications from a paired phone)"
+                    );
                 }
-                if let Some(error) = &s.push_entitlement_error {
-                    println!("push plan  : refresh failed: {error}");
+                for credential in &s.push_credentials {
+                    println!(
+                        "push relay : {} (server {})",
+                        credential.relay_url, credential.server_id
+                    );
+                    match &credential.entitlement {
+                        Some(snapshot) => {
+                            let valid_until = snapshot
+                                .entitlement
+                                .valid_until
+                                .map(|end| format!(", valid until {end}"))
+                                .unwrap_or_default();
+                            println!(
+                                "push plan  : {} / {}{} (up to {}/day)",
+                                snapshot.entitlement.plan,
+                                snapshot.entitlement.status,
+                                valid_until,
+                                snapshot.entitlement.limits.push_per_day
+                            );
+                        }
+                        None => println!(
+                            "push plan  : unknown (waiting for the entitlement refresh)"
+                        ),
+                    }
+                    if let Some(error) = &credential.entitlement_error {
+                        println!("push plan  : refresh failed: {error}");
+                    }
                 }
                 if let Some(error) = &s.push_last_error {
                     println!("push error : {error}");
@@ -2157,50 +2188,65 @@ async fn cmd_doctor(json: bool, verbose: bool) -> Result<()> {
         }
 
         if s.push_enabled {
-            if !s.push_token_set {
+            if s.push_credentials.is_empty() {
                 checks.push(
-                    Check::fail("push", "enabled but push.server_token is unset").with_hint(
-                        "install the server token from the Raemote app, or set it locally",
-                    ),
+                    Check::fail("push", "enabled but no phone has installed a push credential")
+                        .with_hint(
+                            "turn on Notifications in the Raemote app on a paired phone, or run `raemote push install` for a self-hosted relay",
+                        ),
                 );
-            } else if s.push_server_id.is_empty() {
-                checks.push(Check::fail("push", "push.server_id is unset").with_hint(
-                    "install the server credential from the Raemote app, or set \
-                         `push.server_id` and `push.server_token` together",
-                ));
             } else if s.push_registered_count == 0 {
                 checks.push(
                     Check::warn("push", "enabled but no device has registered")
                         .with_hint("enable notifications on the phone, then retry"),
                 );
             } else {
+                let relays: Vec<&str> = s
+                    .push_credentials
+                    .iter()
+                    .map(|credential| credential.relay_url.as_str())
+                    .collect();
                 checks.push(Check::ok(
                     "push",
                     format!(
-                        "enabled via {} ({} registered device(s))",
-                        s.push_relay_url, s.push_registered_count
+                        "enabled via {} ({} credential(s), {} registered device(s))",
+                        relays.join(", "),
+                        s.push_credentials.len(),
+                        s.push_registered_count
                     ),
                 ));
             }
-            match &s.push_entitlement {
-                Some(snapshot) => checks.push(Check::ok(
-                    "push plan",
-                    format!(
-                        "{} / {}, {} notifications/day (checked {}s ago)",
-                        snapshot.entitlement.plan,
-                        snapshot.entitlement.status,
-                        snapshot.entitlement.limits.push_per_day,
-                        unix_now().saturating_sub(snapshot.fetched_at)
-                    ),
-                )),
-                None if s.push_entitlement_error.is_some() => checks.push(Check::warn(
-                    "push plan",
-                    s.push_entitlement_error.clone().unwrap_or_default(),
-                )),
-                None => checks.push(Check::warn(
-                    "push plan",
-                    "no entitlement snapshot yet".to_string(),
-                )),
+            for credential in &s.push_credentials {
+                match &credential.entitlement {
+                    Some(snapshot) => checks.push(Check::ok(
+                        "push plan",
+                        format!(
+                            "{}: {} / {}, {} notifications/day (checked {}s ago)",
+                            credential.server_id,
+                            snapshot.entitlement.plan,
+                            snapshot.entitlement.status,
+                            snapshot.entitlement.limits.push_per_day,
+                            unix_now().saturating_sub(snapshot.fetched_at)
+                        ),
+                    )),
+                    None if credential.entitlement_error.is_some() => {
+                        checks.push(Check::warn(
+                            "push plan",
+                            format!(
+                                "{}: {}",
+                                credential.server_id,
+                                credential
+                                    .entitlement_error
+                                    .clone()
+                                    .unwrap_or_default()
+                            ),
+                        ));
+                    }
+                    None => checks.push(Check::warn(
+                        "push plan",
+                        format!("{}: no entitlement snapshot yet", credential.server_id),
+                    )),
+                }
             }
             if let Some(error) = &s.push_last_error {
                 checks.push(Check::warn("push relay", error));
@@ -2940,6 +2986,84 @@ async fn cmd_restart() -> Result<()> {
     // Wait a bit for the socket to be cleaned up
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     cmd_start()
+}
+
+// ---------------------------------------------------------------------------
+// Push credential command
+// ---------------------------------------------------------------------------
+
+async fn cmd_push_install(
+    relay_url: String,
+    server_id: String,
+    devices: Vec<String>,
+    json: bool,
+) -> Result<()> {
+    use std::io::{IsTerminal as _, Read as _};
+    use raemote::push::credentials::{PushCredentialsStore, ServerCredential};
+
+    let config_path = config::config_path(None)?;
+    let mut cfg = config::load(&config_path)?;
+    let relay_url = raemote::push::client::validate_relay_url(
+        relay_url.trim(),
+        cfg.push.allow_insecure_loopback,
+    )
+    .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+    if std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "pipe the server token on stdin, e.g. printf '%s' \"$SERVER_TOKEN\" | raemote push install ..."
+        );
+    }
+    let mut token = String::new();
+    std::io::stdin().read_to_string(&mut token)?;
+    let credential = ServerCredential {
+        server_id: server_id.trim().to_string(),
+        server_token: token.trim().to_string(),
+        relay_url,
+    };
+    credential.validate()?;
+
+    let auth = raemote::auth::AuthState::load(300)?;
+    let nodes: Vec<_> = devices
+        .iter()
+        .map(|device| raemote::push::resolve_device(&auth, device))
+        .collect::<Result<Vec<_>>>()?;
+    let store = PushCredentialsStore::open_default()?;
+    for node in &nodes {
+        store.remember(*node, credential.clone())?;
+    }
+
+    cfg.push.enabled = true;
+    config::validate(&cfg)?;
+    config::save(&cfg, &config_path)?;
+    if daemon_running()
+        && let Ok(Response::Reload(r)) = ipc_request(Request::Reload).await
+        && !r.restart_required.is_empty()
+    {
+        println!(
+            "note: restart required for: {}",
+            r.restart_required.join(", ")
+        );
+    }
+
+    let device_ids: Vec<String> = nodes.iter().map(|node| node.to_string()).collect();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "enabled": true,
+                "relay_url": credential.relay_url,
+                "server_id": credential.server_id,
+                "devices": device_ids,
+            })
+        );
+    } else {
+        println!(
+            "installed push credential for {} device(s) via {}",
+            device_ids.len(),
+            credential.relay_url
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

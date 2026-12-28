@@ -238,27 +238,6 @@ config_keys! {
             Ok(())
         }
     ),
-    "push.relay_url" => (
-        |c: &Config| c.push.relay_url.clone(),
-        |c: &mut Config, v: &str| {
-            c.push.relay_url = v.to_string();
-            Ok(())
-        }
-    ),
-    "push.server_token" => (
-        |c: &Config| secret_state(&c.push.server_token).to_string(),
-        |c: &mut Config, v: &str| {
-            c.push.server_token = v.to_string();
-            Ok(())
-        }
-    ),
-    "push.server_id" => (
-        |c: &Config| c.push.server_id.clone(),
-        |c: &mut Config, v: &str| {
-            c.push.server_id = v.to_string();
-            Ok(())
-        }
-    ),
     "push.request_timeout_secs" => (
         |c: &Config| c.push.request_timeout_secs.to_string(),
         |c: &mut Config, v: &str| {
@@ -734,25 +713,14 @@ impl Default for WatchdogConfig {
     }
 }
 
-/// Push notification settings.
-///
-/// `server_token` is a server-scoped credential issued by the entitlement
-/// service (or an operator during local development). It must never be logged
-/// or included in `raemote config show` output.
+/// Push behavior only. The relay URL, server id, and bearer token are
+/// per-account credentials installed by paired phones
+/// (`~/.raemote/push/credentials.json`), never config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushConfig {
     /// Whether outbound notifications are enabled.
     #[serde(default)]
     pub enabled: bool,
-    /// Base URL of the Raemote push relay.
-    #[serde(default)]
-    pub relay_url: String,
-    /// Server-scoped bearer token. Secret.
-    #[serde(default)]
-    pub server_token: String,
-    /// Entitlement-service server id that owns `server_token`.
-    #[serde(default)]
-    pub server_id: String,
     /// Per-request relay timeout, in seconds.
     #[serde(default = "default_push_request_timeout_secs")]
     pub request_timeout_secs: u64,
@@ -765,9 +733,6 @@ impl Default for PushConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            relay_url: String::new(),
-            server_token: String::new(),
-            server_id: String::new(),
             request_timeout_secs: default_push_request_timeout_secs(),
             allow_insecure_loopback: false,
         }
@@ -1092,15 +1057,6 @@ fn env_override(config: &mut Config) -> Result<()> {
         "RAEMOTE_WATCHDOG_MAX_COOLDOWN_SECS",
     );
     override_from_env(&mut config.push.enabled, "RAEMOTE_PUSH_ENABLED");
-    if let Ok(value) = std::env::var("RAEMOTE_PUSH_RELAY_URL") {
-        config.push.relay_url = value;
-    }
-    if let Ok(value) = std::env::var("RAEMOTE_PUSH_SERVER_TOKEN") {
-        config.push.server_token = value;
-    }
-    if let Ok(value) = std::env::var("RAEMOTE_PUSH_SERVER_ID") {
-        config.push.server_id = value;
-    }
     override_from_env(
         &mut config.push.request_timeout_secs,
         "RAEMOTE_PUSH_TIMEOUT_SECS",
@@ -1206,37 +1162,6 @@ pub fn validate(config: &Config) -> Result<()> {
     }
     if config.push.request_timeout_secs == 0 {
         errors.push("push.request_timeout_secs must be > 0".into());
-    }
-    if config.push.enabled {
-        if config.push.relay_url.trim().is_empty() {
-            errors.push("push.relay_url is required when push.enabled is true".into());
-        }
-        if config.push.server_token.trim().is_empty() {
-            errors.push("push.server_token is required when push.enabled is true".into());
-        }
-        if let Err(err) = crate::push::client::validate_relay_url(
-            &config.push.relay_url,
-            config.push.allow_insecure_loopback,
-        ) {
-            errors.push(format!("push.relay_url: {err}"));
-        }
-    }
-    if !config.push.server_token.is_empty() {
-        if config
-            .push
-            .server_token
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-        {
-            errors
-                .push("push.server_token must not contain whitespace or control characters".into());
-        }
-        if config.push.server_token.len() < 16 && !config.push.allow_insecure_loopback {
-            errors.push(
-                "push.server_token must be at least 16 characters (short tokens are allowed only with push.allow_insecure_loopback)"
-                    .into(),
-            );
-        }
     }
 
     if !config.webhook.token.is_empty() {
@@ -1387,14 +1312,12 @@ cooldown_secs = 300
 max_cooldown_secs = 1800
 
 [push]
-# Send notifications through the Raemote push relay (APNs on iOS).
-# `server_token` is a secret issued by the entitlement service; `config show`
-# redacts it. For local development only, plain HTTP to 127.0.0.1/localhost/::1
-# is accepted when allow_insecure_loopback is true.
+# Send notifications through the Raemote push relay (APNs on iOS). The relay
+# URL, server id, and bearer token are runtime credentials installed by paired
+# phones (`~/.raemote/push/credentials.json`), not part of this file. For local
+# development only, plain HTTP to 127.0.0.1/localhost/::1 is accepted when
+# allow_insecure_loopback is true.
 enabled = false
-relay_url = ""
-server_token = ""
-server_id = ""
 request_timeout_secs = 10
 allow_insecure_loopback = false
 
@@ -1431,13 +1354,11 @@ disk_percent = 90
 
 /// A display-only copy with secret config values redacted.
 ///
-/// `raemote config show` must never print `push.server_token`. Keep this
-/// function as the single place that decides which values are secret.
+/// `raemote config show` must never print `webhook.token`. Keep this function
+/// as the single place that decides which values are secret. Push credentials
+/// live outside config in `push/credentials.json`.
 pub fn redacted(config: &Config) -> Config {
     let mut copy = config.clone();
-    if !copy.push.server_token.is_empty() {
-        copy.push.server_token = "<redacted>".to_string();
-    }
     if !copy.webhook.token.is_empty() {
         copy.webhook.token = "<redacted>".to_string();
     }
@@ -1849,30 +1770,33 @@ mod tests {
     }
 
     #[test]
-    fn push_validation_accepts_https_and_rejects_plain_lan_http() {
+    fn push_validation_needs_only_behavior_settings() {
         let mut config = Config::default();
         config.push.enabled = true;
-        config.push.relay_url = "https://push.example.com".into();
-        config.push.server_token = "0123456789abcdef".into();
-        config.push.server_id = "22222222-2222-4222-8222-222222222222".into();
         validate(&config).unwrap();
 
-        config.push.relay_url = "http://192.168.1.2:8787".into();
+        config.push.request_timeout_secs = 0;
         assert!(validate(&config).is_err());
-
-        config.push.relay_url = "http://127.0.0.1:8787".into();
-        config.push.allow_insecure_loopback = true;
-        config.push.server_token = "dev-token".into();
-        validate(&config).unwrap();
     }
 
     #[test]
-    fn push_secret_is_redacted_for_display_only() {
+    fn legacy_push_credential_keys_in_config_are_ignored() {
+        let toml = "[push]\nenabled = true\nrelay_url = \"https://old.example.com\"\nserver_token = \"old-secret-token-012345\"\nserver_id = \"22222222-2222-4222-8222-222222222222\"\n";
+        let config: Config = toml::from_str(toml).unwrap();
+        assert!(config.push.enabled);
+        validate(&config).unwrap();
+        assert!(config.get_key("push.relay_url").is_none());
+        assert!(config.get_key("push.server_token").is_none());
+        assert!(config.get_key("push.server_id").is_none());
+    }
+
+    #[test]
+    fn webhook_secret_is_redacted_for_display_only() {
         let mut config = Config::default();
-        config.push.server_token = "super-secret-token".into();
+        config.webhook.token = "super-secret-token".into();
         let shown = redacted(&config);
-        assert_eq!(shown.push.server_token, "<redacted>");
-        assert_eq!(config.push.server_token, "super-secret-token");
+        assert_eq!(shown.webhook.token, "<redacted>");
+        assert_eq!(config.webhook.token, "super-secret-token");
         assert_eq!(secret_state(""), "unset");
         assert_eq!(secret_state("set"), "set");
     }
@@ -1927,22 +1851,11 @@ mod tests {
             Some("v2")
         );
 
-        config
-            .set_key("push.relay_url", "https://push.example.com")
-            .unwrap();
-        assert_eq!(
-            config.get_key("push.relay_url").as_deref(),
-            Some("https://push.example.com")
-        );
-        config
-            .set_key("push.server_token", "super-secret-token")
-            .unwrap();
-        assert_eq!(config.get_key("push.server_token").as_deref(), Some("set"));
-        config.set_key("push.server_token", "").unwrap();
-        assert_eq!(
-            config.get_key("push.server_token").as_deref(),
-            Some("unset")
-        );
+        config.set_key("push.enabled", "true").unwrap();
+        assert_eq!(config.get_key("push.enabled").as_deref(), Some("true"));
+        assert!(config.set_key("push.relay_url", "https://x").is_err());
+        assert!(config.set_key("push.server_token", "x").is_err());
+        assert!(config.set_key("push.server_id", "x").is_err());
 
         config
             .set_key("network.proxy", "http://127.0.0.1:10808")

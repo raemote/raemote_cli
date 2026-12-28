@@ -129,13 +129,13 @@ row; file anything that fails.
 | H5 | Kill the SSH tunnel mid-session. | Terminal restores mouse/bracketed-paste/alt-screen/layout modes (non-`--proxy` modes). |
 | H6 | `scp -o ProxyCommand="raemote ssh --proxy <id>" …`. | File transfers with a clean stdout stream. |
 
-### I. Push notifications and Pro (optional)
+### I. Push notifications (optional)
 
 | ID | Steps | Expected |
 | --- | --- | --- |
 | I1 | `raemote notify` + enable notifications for a paired server in the app. | Device registers; a test notification arrives with no plaintext visible to the relay. |
 | I2 | Disable a server toggle and send again. | Notification does not arrive for that server. |
-| I3 | Subscribe to Pro in App Store sandbox. | App Store sends the server notification; plan updates to Pro and the daily notification quota increases to the Pro tier limit. |
+| I3 | Complete an in-app purchase in the App Store sandbox. | App Store sends the server notification; the plan snapshot updates and the daily notification quota increases. |
 | I4 | Restore purchases and cancel/renew flow. | Restore is idempotent; plan updates on renewal/expiry; **Delete Raemote Account** removes push account data. |
 | I5 | Open the **Notifications** tab after several pushes and open one. | History shows the newest entries once each; tapping opens the target app/SSH/server; today's quota matches `raemote status`. |
 

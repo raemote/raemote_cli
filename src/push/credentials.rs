@@ -113,6 +113,13 @@ impl PushCredentialsStore {
         }
     }
 
+    /// The default store under this user's data directory.
+    pub fn open_default() -> Result<Self> {
+        Ok(Self::new(
+            crate::identity::data_dir()?.join("push").join("credentials.json"),
+        ))
+    }
+
     /// The backing file path.
     pub fn path(&self) -> &std::path::Path {
         &self.path
@@ -171,6 +178,13 @@ impl PushCredentialsStore {
         file.devices.insert(node.to_string(), server_id);
         file.prune_unreferenced_credentials();
         self.save_locked(&file)
+    }
+
+    /// Every installed credential, sorted by server id.
+    pub fn all(&self) -> Result<Vec<ServerCredential>> {
+        let _guard = self.lock.lock().expect("push credentials lock poisoned");
+        let file = self.load_locked()?;
+        Ok(file.credentials.into_values().collect())
     }
 
     /// The credential that owns `node`, if that phone installed one.

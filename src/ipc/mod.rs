@@ -233,27 +233,15 @@ pub struct StatusResponse {
     /// Whether outbound push notifications are enabled.
     #[serde(default)]
     pub push_enabled: bool,
-    /// Configured push relay URL.
+    /// Installed push credentials (one per enrolling account).
     #[serde(default)]
-    pub push_relay_url: String,
-    /// Whether a push server token is configured (never the value).
-    #[serde(default)]
-    pub push_token_set: bool,
+    pub push_credentials: Vec<crate::push::PushCredentialStatus>,
     /// Number of local device push registrations.
     #[serde(default)]
     pub push_registered_count: usize,
     /// Last push relay error.
     #[serde(default)]
     pub push_last_error: Option<String>,
-    /// Entitlement-service server id (not a secret).
-    #[serde(default)]
-    pub push_server_id: String,
-    /// The last entitlement snapshot, when one has been fetched.
-    #[serde(default)]
-    pub push_entitlement: Option<crate::push::EntitlementSnapshot>,
-    /// Why the last entitlement refresh failed, if it did.
-    #[serde(default)]
-    pub push_entitlement_error: Option<String>,
     /// Whether the local webhook listener is enabled in config.
     #[serde(default)]
     pub webhook_enabled: bool,

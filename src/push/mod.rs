@@ -9,6 +9,7 @@ pub mod credentials;
 pub mod envelope;
 pub mod registry;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -115,23 +116,26 @@ pub struct EnrollmentProof {
     pub signature: String,
 }
 
+/// Diagnostics for one installed server credential.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushCredentialStatus {
+    /// Entitlement-service server id (not a secret).
+    pub server_id: String,
+    /// Relay base URL.
+    pub relay_url: String,
+    /// The last entitlement snapshot for this credential, when fetched.
+    pub entitlement: Option<EntitlementSnapshot>,
+    /// Why the last entitlement refresh failed, if it did.
+    pub entitlement_error: Option<String>,
+}
+
 /// Diagnostics for `raemote status` / `doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushStatus {
     /// Whether outbound push is enabled.
     pub enabled: bool,
-    /// Whether a relay URL is configured.
-    pub relay_configured: bool,
-    /// Whether a server token is configured (never the value).
-    pub token_set: bool,
-    /// Relay base URL.
-    pub relay_url: String,
-    /// Entitlement-service server id (not a secret).
-    pub server_id: String,
-    /// The last entitlement snapshot, when one has been fetched.
-    pub entitlement: Option<EntitlementSnapshot>,
-    /// Why the last entitlement refresh failed, if it did.
-    pub entitlement_error: Option<String>,
+    /// Installed server credentials, sorted by server id.
+    pub credentials: Vec<PushCredentialStatus>,
     /// Number of local device registrations.
     pub registered_devices: usize,
     /// Last relay/notify error, if any.
@@ -355,8 +359,8 @@ pub struct PushService {
     secret: SecretKey,
     node_id: EndpointId,
     last_error: Arc<RwLock<Option<String>>>,
-    entitlement: Arc<RwLock<Option<EntitlementSnapshot>>>,
-    entitlement_error: Arc<RwLock<Option<String>>>,
+    entitlements: Arc<RwLock<BTreeMap<String, EntitlementSnapshot>>>,
+    entitlement_errors: Arc<RwLock<BTreeMap<String, String>>>,
 }
 
 impl std::fmt::Debug for PushService {
@@ -402,8 +406,8 @@ impl PushService {
             secret,
             node_id,
             last_error: Arc::new(RwLock::new(None)),
-            entitlement: Arc::new(RwLock::new(None)),
-            entitlement_error: Arc::new(RwLock::new(None)),
+            entitlements: Arc::new(RwLock::new(BTreeMap::new())),
+            entitlement_errors: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -430,65 +434,15 @@ impl PushService {
         }
     }
 
-    /// Build a relay client from the primary (config) credential.
-    pub fn client(&self) -> Result<Option<RelayClient>, RelayError> {
-        let (enabled, relay_url, token, timeout, allow_insecure) = {
+    /// Build a relay client from one installed credential.
+    fn relay_client(&self, credential: &ServerCredential) -> std::result::Result<RelayClient, PushError> {
+        let (timeout, allow_insecure) = {
             let cfg = self.config.read().expect("config poisoned");
             (
-                cfg.push.enabled,
-                cfg.push.relay_url.clone(),
-                cfg.push.server_token.clone(),
                 cfg.push.request_timeout_secs,
                 cfg.push.allow_insecure_loopback,
             )
         };
-        if !enabled {
-            return Ok(None);
-        }
-        RelayClient::new(
-            &relay_url,
-            &token,
-            Duration::from_secs(timeout),
-            allow_insecure,
-            self.secret.clone(),
-            self.node_id,
-        )
-        .map(Some)
-        .map_err(|err| RelayError {
-            status: None,
-            code: "push_not_configured".into(),
-            message: err.to_string(),
-            retry_after: None,
-        })
-    }
-
-    /// Build a relay client for one phone: use the credential installed by
-    /// that phone's account, falling back to the primary config credential
-    /// for legacy/self-hosted single-credential setups.
-    fn client_for_node(&self, node: EndpointId) -> Result<Option<RelayClient>, RelayError> {
-        let credential = self
-            .credentials
-            .credential_for(node)
-            .map_err(|err| RelayError {
-                status: None,
-                code: "push_credentials_invalid".into(),
-                message: err.to_string(),
-                retry_after: None,
-            })?;
-        let Some(credential) = credential else {
-            return self.client();
-        };
-        let (enabled, timeout, allow_insecure) = {
-            let cfg = self.config.read().expect("config poisoned");
-            (
-                cfg.push.enabled,
-                cfg.push.request_timeout_secs,
-                cfg.push.allow_insecure_loopback,
-            )
-        };
-        if !enabled {
-            return Ok(None);
-        }
         RelayClient::new(
             &credential.relay_url,
             &credential.server_token,
@@ -497,13 +451,34 @@ impl PushService {
             self.secret.clone(),
             self.node_id,
         )
-        .map(Some)
-        .map_err(|err| RelayError {
-            status: None,
-            code: "push_not_configured".into(),
-            message: err.to_string(),
-            retry_after: None,
+        .map_err(|err| {
+            PushError::relay(RelayError {
+                status: None,
+                code: "push_not_configured".into(),
+                message: err.to_string(),
+                retry_after: None,
+            })
         })
+    }
+
+    /// Build a relay client for one phone from the credential its account
+    /// installed over the authenticated iroh channel.
+    fn client_for_node(&self, node: EndpointId) -> std::result::Result<RelayClient, PushError> {
+        let enabled = self.config.read().expect("config poisoned").push.enabled;
+        if !enabled {
+            return Err(PushError::new(
+                PushErrorKind::Disabled,
+                "push is disabled (set push.enabled = true)",
+            ));
+        }
+        let credential = self.credentials.credential_for(node).map_err(invalid_anyhow)?;
+        let Some(credential) = credential else {
+            return Err(PushError::new(
+                PushErrorKind::Disabled,
+                "no push credential is installed for this device; enable notifications from the paired phone",
+            ));
+        };
+        self.relay_client(&credential)
     }
 
     /// Store a server credential installed by one paired phone and associate
@@ -522,15 +497,7 @@ impl PushService {
         node: EndpointId,
         request: RegisterRequest,
     ) -> std::result::Result<PushRegistrationView, PushError> {
-        let client = self
-            .client_for_node(node)
-            .map_err(PushError::relay)?
-            .ok_or_else(|| {
-                PushError::new(
-                    PushErrorKind::Disabled,
-                    "push is disabled (set push.enabled = true)",
-                )
-            })?;
+        let client = self.client_for_node(node)?;
         validate_key_id(&request.key_id).map_err(invalid_error)?;
         decode_key(&request.key).map_err(invalid_error)?;
         validate_topic(&request.topic)?;
@@ -579,7 +546,7 @@ impl PushService {
         };
         let mut warning = None;
         let mut relay_notified = false;
-        if let Ok(Some(client)) = self.client_for_node(node) {
+        if let Ok(client) = self.client_for_node(node) {
             match client.delete_device(&registration.device_id).await {
                 Ok(()) => relay_notified = true,
                 Err(err) => warning = Some(err.to_string()),
@@ -599,15 +566,7 @@ impl PushService {
 
     /// Today's notification quota usage for the calling phone's account.
     pub async fn usage(&self, node: EndpointId) -> std::result::Result<Usage, PushError> {
-        let client = self
-            .client_for_node(node)
-            .map_err(PushError::relay)?
-            .ok_or_else(|| {
-                PushError::new(
-                    PushErrorKind::Disabled,
-                    "push is disabled (set push.enabled = true)",
-                )
-            })?;
+        let client = self.client_for_node(node)?;
         client.usage().await.map_err(PushError::relay)
     }
 
@@ -632,14 +591,7 @@ impl PushService {
             .ok()
             .flatten()
             .map(|credential| credential.relay_url)
-            .unwrap_or_else(|| {
-                self.config
-                    .read()
-                    .expect("config poisoned")
-                    .push
-                    .relay_url
-                    .clone()
-            });
+            .unwrap_or_default();
         match registration {
             Some(registration) => {
                 let key_id = registration.current_key().map(|k| k.key_id.clone());
@@ -667,89 +619,109 @@ impl PushService {
 
     /// Server-wide push diagnostics.
     pub fn status(&self) -> PushStatus {
-        let cfg = self.config.read().expect("config poisoned");
+        let enabled = self.config.read().expect("config poisoned").push.enabled;
+        let entitlements = self.entitlements.read().expect("entitlements poisoned");
+        let errors = self
+            .entitlement_errors
+            .read()
+            .expect("entitlement_errors poisoned");
+        let credentials = self
+            .credentials
+            .all()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|credential| PushCredentialStatus {
+                entitlement: entitlements.get(&credential.server_id).cloned(),
+                entitlement_error: errors.get(&credential.server_id).cloned(),
+                server_id: credential.server_id,
+                relay_url: credential.relay_url,
+            })
+            .collect();
         PushStatus {
-            enabled: cfg.push.enabled,
-            relay_configured: !cfg.push.relay_url.trim().is_empty(),
-            token_set: !cfg.push.server_token.is_empty(),
-            relay_url: cfg.push.relay_url.clone(),
-            server_id: cfg.push.server_id.clone(),
-            entitlement: self
-                .entitlement
-                .read()
-                .expect("entitlement poisoned")
-                .clone(),
-            entitlement_error: self
-                .entitlement_error
-                .read()
-                .expect("entitlement_error poisoned")
-                .clone(),
+            enabled,
+            credentials,
             registered_devices: self.registry.count(),
             last_error: self.last_error.read().expect("last_error poisoned").clone(),
         }
     }
 
-    /// Refresh the server's entitlement snapshot from the relay.
+    /// The cached entitlement snapshot for the credential owning `node`.
+    pub fn entitlement_for(&self, node: EndpointId) -> Option<EntitlementSnapshot> {
+        let credential = self.credentials.credential_for(node).ok().flatten()?;
+        self.entitlements
+            .read()
+            .expect("entitlements poisoned")
+            .get(&credential.server_id)
+            .cloned()
+    }
+
+    /// Refresh every installed credential's entitlement snapshot from its relay.
     ///
     /// This is deliberately advisory: push authorization and quota are still
-    /// enforced by the relay on every request. A failure keeps the previous
-    /// snapshot and records the error for `status`/`doctor`.
-    pub async fn refresh_entitlement(&self) -> Result<Option<EntitlementSnapshot>> {
-        let server_id = {
-            let cfg = self.config.read().expect("config poisoned");
-            cfg.push.server_id.trim().to_string()
-        };
-        let Some(client) = self.client().map_err(|err| anyhow::anyhow!("{err}"))? else {
-            *self
-                .entitlement_error
+    /// enforced by the relay on every request. A failed refresh keeps the
+    /// previous snapshot and records the error for `status`/`doctor`.
+    pub async fn refresh_entitlement(&self) -> Result<()> {
+        let enabled = self.config.read().expect("config poisoned").push.enabled;
+        if !enabled {
+            self.entitlement_errors
                 .write()
-                .expect("entitlement_error poisoned") = None;
-            return Ok(None);
-        };
-        if server_id.is_empty() {
-            let message =
-                "push.server_id is not configured; cannot refresh the entitlement snapshot";
-            *self
-                .entitlement_error
-                .write()
-                .expect("entitlement_error poisoned") = Some(message.to_string());
-            bail!(message);
+                .expect("entitlement_errors poisoned")
+                .clear();
+            return Ok(());
         }
-        match client.entitlement(&server_id).await {
-            Ok(entitlement) => {
-                let snapshot = EntitlementSnapshot {
-                    entitlement,
-                    fetched_at: unix_now(),
-                };
-                *self.entitlement.write().expect("entitlement poisoned") = Some(snapshot.clone());
-                *self
-                    .entitlement_error
-                    .write()
-                    .expect("entitlement_error poisoned") = None;
-                Ok(Some(snapshot))
-            }
-            Err(err) => {
-                *self
-                    .entitlement_error
-                    .write()
-                    .expect("entitlement_error poisoned") = Some(err.to_string());
-                Err(anyhow::anyhow!("{err}"))
+        let credentials = self.credentials.all()?;
+        let current: std::collections::BTreeSet<&str> = credentials
+            .iter()
+            .map(|credential| credential.server_id.as_str())
+            .collect();
+        let mut snapshots = self.entitlements.read().expect("entitlements poisoned").clone();
+        snapshots.retain(|server_id, _| current.contains(server_id.as_str()));
+        let mut errors = BTreeMap::new();
+        for credential in &credentials {
+            match self.relay_client(credential) {
+                Ok(client) => match client.entitlement(&credential.server_id).await {
+                    Ok(entitlement) => {
+                        snapshots.insert(
+                            credential.server_id.clone(),
+                            EntitlementSnapshot {
+                                entitlement,
+                                fetched_at: unix_now(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        errors.insert(credential.server_id.clone(), err.to_string());
+                    }
+                },
+                Err(err) => {
+                    errors.insert(credential.server_id.clone(), err.to_string());
+                }
             }
         }
+        *self.entitlements.write().expect("entitlements poisoned") = snapshots;
+        *self
+            .entitlement_errors
+            .write()
+            .expect("entitlement_errors poisoned") = errors.clone();
+        if !errors.is_empty() {
+            bail!(
+                "{}",
+                errors
+                    .into_values()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+        Ok(())
     }
 
     /// Refresh immediately, then every [`ENTITLEMENT_REFRESH_SECS`] until
-    /// shutdown. Configuration reload can change the relay/token; each pass
-    /// rebuilds the client from the current config.
+    /// shutdown. Each pass reads the installed credentials, so a phone that
+    /// installs or rotates one needs no config reload.
     pub async fn refresh_entitlement_until_shutdown(&self, shutdown: Arc<Notify>) {
         loop {
             match self.refresh_entitlement().await {
-                Ok(Some(snapshot)) => tracing::info!(
-                    plan = %snapshot.entitlement.plan,
-                    status = %snapshot.entitlement.status,
-                    "push entitlement snapshot refreshed"
-                ),
-                Ok(None) => {}
+                Ok(()) => tracing::debug!("push entitlement snapshots refreshed"),
                 Err(error) => tracing::warn!("push entitlement refresh failed: {error:#}"),
             }
             tokio::select! {
@@ -876,15 +848,7 @@ impl PushService {
         if request.dry_run {
             return Ok(outcome);
         }
-        let client = self
-            .client_for_node(request.node)
-            .map_err(PushError::relay)?
-            .ok_or_else(|| {
-                PushError::new(
-                    PushErrorKind::Disabled,
-                    "push is disabled (set push.enabled = true)",
-                )
-            })?;
+        let client = self.client_for_node(request.node)?;
         match client.push(&envelope).await {
             Ok(receipt) => {
                 outcome.apns_id = receipt.apns_id;
@@ -1033,8 +997,8 @@ impl Clone for PushService {
             secret: self.secret.clone(),
             node_id: self.node_id,
             last_error: self.last_error.clone(),
-            entitlement: self.entitlement.clone(),
-            entitlement_error: self.entitlement_error.clone(),
+            entitlements: self.entitlements.clone(),
+            entitlement_errors: self.entitlement_errors.clone(),
         }
     }
 }
@@ -1269,7 +1233,7 @@ mod tests {
             "plan": "pro",
             "status": "active",
             "valid_until": unix_now() + 3600,
-            "limits": { "push_per_day": 5000, "devices": 10, "servers": 10 }
+            "limits": { "push_per_day": 5000, "devices": 20, "servers": 10 }
         })
         .to_string();
         let expected_path = format!("/v1/servers/{server_id}/entitlement");
@@ -1288,53 +1252,79 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
         });
 
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PushRegistry::new(dir.path().join("push"));
         let mut config = Config::default();
         config.push.enabled = true;
-        config.push.relay_url = format!("http://{addr}");
-        config.push.server_token = "local-dev-server-token".into();
-        config.push.server_id = server_id.into();
         config.push.allow_insecure_loopback = true;
         let secret = SecretKey::from_bytes(&[5; 32]);
-        let service = PushService::new(
+        let service = PushService::with_registry(
             Arc::new(RwLock::new(config)),
             Arc::new(RwLock::new(Catalog::empty())),
             secret.clone(),
             secret.public(),
-        )
-        .unwrap();
+            registry,
+        );
+        let phone = SecretKey::from_bytes(&[15; 32]).public();
+        service
+            .remember_credential(
+                phone,
+                ServerCredential {
+                    server_id: server_id.into(),
+                    server_token: "local-dev-server-token".into(),
+                    relay_url: format!("http://{addr}"),
+                },
+            )
+            .unwrap();
 
-        let snapshot = service.refresh_entitlement().await.unwrap().unwrap();
+        service.refresh_entitlement().await.unwrap();
+        let snapshot = service.entitlement_for(phone).unwrap();
         assert_eq!(snapshot.entitlement.plan, "pro");
         assert_eq!(snapshot.entitlement.limits.push_per_day, 5000);
         let status = service.status();
-        assert_eq!(status.server_id, server_id);
-        assert_eq!(status.entitlement.unwrap().entitlement.status, "active");
-        assert!(status.entitlement_error.is_none());
+        let credential = &status.credentials[0];
+        assert_eq!(credential.server_id, server_id);
+        assert_eq!(
+            credential.entitlement.as_ref().unwrap().entitlement.status,
+            "active"
+        );
+        assert!(credential.entitlement_error.is_none());
         server.await.unwrap();
     }
 
     #[tokio::test]
     async fn a_failed_entitlement_refresh_is_visible_in_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PushRegistry::new(dir.path().join("push"));
         let mut config = Config::default();
         config.push.enabled = true;
-        config.push.relay_url = "http://127.0.0.1:9".into();
-        config.push.server_token = "local-dev-server-token".into();
-        config.push.server_id = "22222222-2222-4222-8222-222222222222".into();
         config.push.allow_insecure_loopback = true;
         config.push.request_timeout_secs = 1;
         let secret = SecretKey::from_bytes(&[6; 32]);
-        let service = PushService::new(
+        let service = PushService::with_registry(
             Arc::new(RwLock::new(config)),
             Arc::new(RwLock::new(Catalog::empty())),
             secret.clone(),
             secret.public(),
-        )
-        .unwrap();
+            registry,
+        );
+        let phone = SecretKey::from_bytes(&[16; 32]).public();
+        service
+            .remember_credential(
+                phone,
+                ServerCredential {
+                    server_id: "22222222-2222-4222-8222-222222222222".into(),
+                    server_token: "local-dev-server-token".into(),
+                    relay_url: "http://127.0.0.1:9".into(),
+                },
+            )
+            .unwrap();
 
         assert!(service.refresh_entitlement().await.is_err());
         let status = service.status();
-        assert!(status.entitlement.is_none());
-        assert!(status.entitlement_error.is_some());
+        let credential = &status.credentials[0];
+        assert!(credential.entitlement.is_none());
+        assert!(credential.entitlement_error.is_some());
     }
 
     #[tokio::test]
@@ -1477,9 +1467,6 @@ mod tests {
 
         let mut config = Config::default();
         config.push.enabled = true;
-        config.push.relay_url = format!("http://{addr}");
-        config.push.server_token = "local-dev-server-token".into();
-        config.push.server_id = "22222222-2222-4222-8222-222222222222".into();
         config.push.allow_insecure_loopback = true;
         let secret = SecretKey::from_bytes(&[23; 32]);
         let service = PushService::with_registry(
@@ -1489,6 +1476,18 @@ mod tests {
             secret.public(),
             registry,
         );
+        for node in [node_a, node_b] {
+            service
+                .remember_credential(
+                    node,
+                    ServerCredential {
+                        server_id: "22222222-2222-4222-8222-222222222222".into(),
+                        server_token: "local-dev-server-token".into(),
+                        relay_url: format!("http://{addr}"),
+                    },
+                )
+                .unwrap();
+        }
         let outcome = service
             .notify_all(
                 &auth,
@@ -1604,9 +1603,6 @@ mod tests {
 
         let mut config = Config::default();
         config.push.enabled = true;
-        config.push.relay_url = "https://primary.invalid".into();
-        config.push.server_token = "primary-token-012345".into();
-        config.push.server_id = "22222222-2222-4222-8222-222222222222".into();
         config.push.allow_insecure_loopback = true;
         let secret = SecretKey::from_bytes(&[33; 32]);
         let service = PushService::with_registry(

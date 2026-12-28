@@ -198,7 +198,7 @@ app's build: Debug sends development tokens, TestFlight/Release builds send
 production tokens (use `both` for a shared sandbox relay).
 
 Quota exhaustion is reported by the relay on every push; the next reset is
-midnight UTC. Pro status comes from the relay's plan snapshot, refreshed by
+midnight UTC. Plan status comes from the relay's plan snapshot, refreshed by
 `raemoted` every ten minutes and after a credential install. If a purchase is
 not reflected, use **Restore Purchases** in the app and then check
 `raemote status` again.

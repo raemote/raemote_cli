@@ -243,17 +243,25 @@ own devices share a plan while family members keep their own accounts and
 quotas.
 
 **With a self-hosted relay.** Start the public relay or its mock mode from its
-README, issue a server credential through the relay's admin API, then point the
-daemon at it:
+README and issue a server credential through the relay's admin API. The relay
+URL, server id, and token are runtime material, never `config.toml` values:
+install them for the paired phone(s) that should use that credential. The token
+is read from stdin:
 
 ```sh
-raemote config set push.relay_url http://127.0.0.1:8787
-raemote config set push.server_token <server-token>
-raemote config set push.server_id 00000000-0000-4000-8000-000000000002
-raemote config set push.allow_insecure_loopback true
-raemote config set push.enabled true
-raemote reload
+raemote config set push.allow_insecure_loopback true   # only for http://127.0.0.1
+printf '%s' '<server-token>' | raemote push install \
+  --relay-url http://127.0.0.1:8787 \
+  --server-id 00000000-0000-4000-8000-000000000002 \
+  --device <phone-node-id|name>
 ```
+
+`push install` stores the credential in `~/.raemote/push/credentials.json`
+(mode 0600), enables `push.enabled`, and asks a running daemon to reload. Repeat
+`--device` to map several paired phones to the same credential. A credential
+installed from the iOS app goes through the same store; a phone that later
+enables Notifications replaces its own mapping.
+
 
 The app's relay and entitlement URLs are build-time settings
 (`RAEMOTE_PUSH_RELAY_URL`, `RAEMOTE_ENTITLEMENT_URL` in `Shared.xcconfig`):
@@ -262,7 +270,8 @@ build at production. App Review uses the production build with a temporary
 server-side Sandbox acceptance window. A self-hosted iOS build overrides them
 in `Local.xcconfig`. `raemote_cli` itself never hard-codes a hosted URL —
 `raemoted` uses whatever credential/relay URL the app installs over iroh or you
-configure manually.
+install with `raemote push install`; `config.toml` only records
+`push.enabled` and transport settings such as `push.allow_insecure_loopback`.
 
 Send a notification:
 
@@ -347,19 +356,15 @@ and resets 5% below the threshold; deadlines remind 7 days before, on the day,
 and once when overdue. Disable the background checks with
 `raemote config set alerts.enabled false`.
 
-`raemote status` shows the cached plan (`free` or `pro`), its daily push limit,
-and the last refresh error. The relay enforces quota on every request; the
-local snapshot is diagnostic only. The iOS app offers **Raemote Pro** (more
-daily notifications and more devices/servers); self-hosted operators set plans
-through the relay's admin API or the hosted entitlement service. The limits are
-data, not hard-coded: free = 500 pushes/day, 5 devices, 3 servers; pro = 5000
-pushes/day, 10 devices, 10 servers (`raemote_push_relay/worker/src/plan-policy.json`).
-A normal homelab fits in the free tier; Pro adds headroom.
+`raemote status` shows the cached plan snapshot from the relay, its daily push
+limit, and the last refresh error. The relay enforces quota on every request;
+the local snapshot is diagnostic only, and the app shows the current account's
+limits and quota. Limits are data, not hard-coded: the relay serves them from
+its plan policy (`raemote_push_relay/worker/src/plan-policy.json`);
+self-hosted operators set plans through the relay's admin API.
 
 Push is separate from SSH and app access: core tunnelling, SSH, and encryption
-stay free; the paid plan only raises push/device/server limits. Managed-relay
-reliability and custom origins are future paid value once they ship, not part
-of Pro today.
+stay free.
 
 ## Commands
 

@@ -774,7 +774,7 @@ fn info(state: &AppState, auth: &AuthState, node: EndpointId) -> Response<ResBod
     let device_ssh = auth.ssh_allowed(node);
     let push = state.push.as_ref().map(|push| {
         let status = push.status();
-        let (plan, plan_status, limits) = match &status.entitlement {
+        let (plan, plan_status, limits) = match push.entitlement_for(node) {
             Some(snapshot) => (
                 Some(snapshot.entitlement.plan.clone()),
                 Some(snapshot.entitlement.status.clone()),
@@ -1490,8 +1490,10 @@ fn rewrite_location(value: &str, origin: &Origin) -> String {
 /// Install a server-scoped push credential sent by a paired phone.
 ///
 /// The caller already passed the ALPN's authorized-device gate. The credential
-/// is persisted with the rest of the config; the relay remains the authority
-/// for whether the token is valid.
+/// (relay URL, server id, token) is runtime material and is stored only in
+/// `push/credentials.json`, mapped to the phone that installed it; config just
+/// records that push is enabled. The relay remains the authority for whether
+/// the token is valid.
 async fn install_push_credential(
     state: &AppState,
     node: EndpointId,
@@ -1499,6 +1501,9 @@ async fn install_push_credential(
 ) -> anyhow::Result<crate::push::InstalledCredentialView> {
     use anyhow::{Context, bail};
 
+    let Some(push) = &state.push else {
+        bail!("push subsystem is unavailable");
+    };
     let Some(path) = state.config_path.as_deref() else {
         bail!("config path is unavailable in this daemon build");
     };
@@ -1517,56 +1522,36 @@ async fn install_push_credential(
         bail!("server_token must not contain whitespace or control characters");
     }
     // A credential install from the phone is always a real deployment: never
-    // let it opt into plain HTTP. Local development uses `raemote config set`.
+    // let it opt into plain HTTP. Local development uses `raemote push install`.
     let relay_url = crate::push::client::validate_relay_url(&request.relay_url, false)
         .map_err(|err| anyhow::anyhow!("{err:#}"))?;
 
+    push.remember_credential(
+        node,
+        ServerCredential {
+            server_id: server_id.clone(),
+            server_token: token,
+            relay_url: relay_url.clone(),
+        },
+    )
+    .context("save push credential")?;
+
     let mut updated = state.config.read().expect("config poisoned").clone();
-    // Keep the config fields as the primary credential for status/entitlement
-    // and legacy single-account installs. A second account's credential lives
-    // in the per-phone credential store and must not overwrite the first.
-    let current_id = updated.push.server_id.trim().to_string();
-    let is_primary = state.push.is_none()
-        || current_id.is_empty()
-        || current_id == server_id
-        || updated.push.server_token.trim().is_empty();
     updated.push.enabled = true;
     updated.push.allow_insecure_loopback = false;
-    if is_primary {
-        updated.push.relay_url = relay_url.clone();
-        updated.push.server_token = token.clone();
-        updated.push.server_id = server_id.clone();
-    } else if updated.push.relay_url.trim().is_empty() {
-        updated.push.relay_url = relay_url.clone();
-    }
-    crate::config::validate(&updated).context("validate push credential")?;
-    if let Some(push) = &state.push {
-        push.remember_credential(
-            node,
-            ServerCredential {
-                server_id: server_id.clone(),
-                server_token: token,
-                relay_url: relay_url.clone(),
-            },
-        )
-        .context("save push credential")?;
-    }
+    crate::config::validate(&updated).context("validate push config")?;
     crate::config::save(&updated, path).with_context(|| format!("save {}", path.display()))?;
     {
         let mut config = state.config.write().expect("config poisoned");
         *config = updated;
     }
 
-    if let Some(push) = &state.push
-        && is_primary
-    {
-        let push = push.clone();
-        tokio::spawn(async move {
-            if let Err(err) = push.refresh_entitlement().await {
-                tracing::warn!("push entitlement refresh after credential install failed: {err:#}");
-            }
-        });
-    }
+    let push = push.clone();
+    tokio::spawn(async move {
+        if let Err(err) = push.refresh_entitlement().await {
+            tracing::warn!("push entitlement refresh after credential install failed: {err:#}");
+        }
+    });
     Ok(crate::push::InstalledCredentialView {
         enabled: true,
         server_id,
@@ -1850,12 +1835,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let config = Arc::new(RwLock::new(Config::default()));
+        let secret = iroh::SecretKey::from_bytes(&[7; 32]);
+        let push = Arc::new(crate::push::PushService::with_registry(
+            config.clone(),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret.clone(),
+            secret.public(),
+            crate::push::registry::PushRegistry::new(dir.path().join("push")),
+        ));
         let state = AppState::new(
             config.clone(),
             Arc::new(RwLock::new(Catalog::empty())),
             test_node_id(),
         )
-        .with_config_path(path.clone());
+        .with_config_path(path.clone())
+        .with_push(push);
 
         let view = install_push_credential(
             &state,
@@ -1873,11 +1867,16 @@ mod tests {
 
         let saved = crate::config::load(&path).unwrap();
         assert!(saved.push.enabled);
-        assert_eq!(saved.push.server_id, view.server_id);
-        assert_eq!(saved.push.server_token, "server-token-at-least-16");
         assert!(!saved.push.allow_insecure_loopback);
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved_text.contains("server-token-at-least-16"));
+        assert!(!saved_text.contains("22222222-2222-4222-8222-222222222222"));
+        let credentials: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("push/credentials.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            config.read().unwrap().push.server_token,
+            credentials["credentials"][&view.server_id]["server_token"],
             "server-token-at-least-16"
         );
     }
@@ -1932,10 +1931,13 @@ mod tests {
         .await
         .unwrap();
 
-        // The first account remains the config-level primary credential.
+        // Config records only that push is enabled; credentials stay in the
+        // runtime credential store.
         let saved = crate::config::load(&config_path).unwrap();
-        assert_eq!(saved.push.server_id, server_a);
-        assert_eq!(saved.push.server_token, "account-a-token-012345");
+        assert!(saved.push.enabled);
+        let saved_text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved_text.contains("account-a-token-012345"));
+        assert!(!saved_text.contains("account-b-token-012345"));
 
         // Both phones and both credentials are stored separately.
         let file: serde_json::Value = serde_json::from_slice(
@@ -1969,13 +1971,23 @@ mod tests {
         let scopes_path = dir.path().join("device_scopes");
         let node = test_node_id();
 
+        let config = Arc::new(RwLock::new(Config::default()));
+        let secret = iroh::SecretKey::from_bytes(&[7; 32]);
+        let push = Arc::new(crate::push::PushService::with_registry(
+            config.clone(),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret.clone(),
+            node,
+            crate::push::registry::PushRegistry::new(dir.path().join("push")),
+        ));
         let state = Arc::new(
             AppState::new(
-                Arc::new(RwLock::new(Config::default())),
+                config,
                 Arc::new(RwLock::new(Catalog::empty())),
                 node,
             )
-            .with_config_path(config_path.clone()),
+            .with_config_path(config_path.clone())
+            .with_push(push),
         );
         let auth = Arc::new(AuthState::load_at(auth_path, names_path, scopes_path, 10).unwrap());
         let token = auth.mint_token(Duration::from_secs(60));
@@ -2027,7 +2039,16 @@ mod tests {
 
         let saved = crate::config::load(&config_path).unwrap();
         assert!(saved.push.enabled);
-        assert_eq!(saved.push.server_token, "server-token-at-least-16");
+        let saved_text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved_text.contains("server-token-at-least-16"));
+        let credentials: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("push/credentials.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            credentials["credentials"]["22222222-2222-4222-8222-222222222222"]["server_token"],
+            "server-token-at-least-16"
+        );
 
         drop(sender);
         server.abort();
@@ -2038,12 +2059,22 @@ mod tests {
     async fn a_phone_install_rejects_plain_http_and_bad_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
+        let config = Arc::new(RwLock::new(Config::default()));
+        let secret = iroh::SecretKey::from_bytes(&[7; 32]);
+        let push = Arc::new(crate::push::PushService::with_registry(
+            config.clone(),
+            Arc::new(RwLock::new(Catalog::empty())),
+            secret.clone(),
+            secret.public(),
+            crate::push::registry::PushRegistry::new(dir.path().join("push")),
+        ));
         let state = AppState::new(
-            Arc::new(RwLock::new(Config::default())),
+            config,
             Arc::new(RwLock::new(Catalog::empty())),
             test_node_id(),
         )
-        .with_config_path(path);
+        .with_config_path(path)
+        .with_push(push);
         let mut request = crate::push::InstallCredentialRequest {
             server_id: "22222222-2222-4222-8222-222222222222".into(),
             server_token: "server-token-at-least-16".into(),
