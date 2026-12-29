@@ -270,6 +270,50 @@ pub struct ServeHandler {
     config_generation: Arc<AtomicU64>,
     /// Number of live authorized serve connections (for status/diagnostics).
     active_connections: Arc<AtomicUsize>,
+    /// The newest authorized serve connection per device. A new connection
+    /// supersedes the old one, which is closed so a suspended client cannot
+    /// leave a zombie hanging around until the QUIC idle timeout.
+    current: Mutex<LatestConnections<Connection>>,
+}
+
+/// The newest accepted connection per device identity.
+///
+/// `adopt` returns the connection it replaced so the caller can close it; the
+/// adoption id fences `release` so a superseded connection ending never removes
+/// the connection that replaced it. Keyed by node id because a device's newer
+/// connection is authoritative for that device only.
+struct LatestConnections<T> {
+    next_id: u64,
+    entries: HashMap<EndpointId, (u64, T)>,
+}
+
+impl<T> LatestConnections<T> {
+    fn new() -> Self {
+        Self {
+            next_id: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn adopt(&mut self, node: EndpointId, conn: T) -> (u64, Option<T>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let previous = self
+            .entries
+            .insert(node, (id, conn))
+            .map(|(_, previous)| previous);
+        (id, previous)
+    }
+
+    fn release(&mut self, node: EndpointId, id: u64) {
+        if self
+            .entries
+            .get(&node)
+            .is_some_and(|(current, _)| *current == id)
+        {
+            self.entries.remove(&node);
+        }
+    }
 }
 
 impl ServeHandler {
@@ -288,6 +332,7 @@ impl ServeHandler {
             limiters,
             config_generation,
             active_connections,
+            current: Mutex::new(LatestConnections::new()),
         }
     }
 
@@ -348,6 +393,18 @@ impl ProtocolHandler for ServeHandler {
             return Ok(());
         }
         tracing::info!(node = %node.fmt_short(), "serving authorized node");
+        let (adoption_id, previous) = self
+            .current
+            .lock()
+            .expect("connections poisoned")
+            .adopt(node, connection.clone());
+        if let Some(previous) = previous {
+            tracing::info!(
+                node = %node.fmt_short(),
+                "superseding previous serve connection"
+            );
+            previous.close(VarInt::from_u32(0), b"superseded by a newer connection");
+        }
         self.active_connections.fetch_add(1, Ordering::Relaxed);
         let _connection_guard = ConnectionGuard(self.active_connections.clone());
         let limiter = self.get_or_create_limiter(node);
@@ -391,6 +448,10 @@ impl ProtocolHandler for ServeHandler {
                 }
             }
         }
+        self.current
+            .lock()
+            .expect("connections poisoned")
+            .release(node, adoption_id);
         Ok(())
     }
 }
@@ -1981,13 +2042,9 @@ mod tests {
             crate::push::registry::PushRegistry::new(dir.path().join("push")),
         ));
         let state = Arc::new(
-            AppState::new(
-                config,
-                Arc::new(RwLock::new(Catalog::empty())),
-                node,
-            )
-            .with_config_path(config_path.clone())
-            .with_push(push),
+            AppState::new(config, Arc::new(RwLock::new(Catalog::empty())), node)
+                .with_config_path(config_path.clone())
+                .with_push(push),
         );
         let auth = Arc::new(AuthState::load_at(auth_path, names_path, scopes_path, 10).unwrap());
         let token = auth.mint_token(Duration::from_secs(60));
@@ -2380,6 +2437,37 @@ mod tests {
 
         // A restricted inviter cannot mint a full-scope invite.
         assert!(resolve_invite_scope(&restricted, Some(vec![3000, 8080, 9999])).is_err());
+    }
+
+    #[test]
+    fn newest_serve_connection_supersedes_the_previous_one() {
+        let mut current: LatestConnections<u32> = LatestConnections::new();
+        let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let other = iroh::SecretKey::from_bytes(&[2; 32]).public();
+
+        let (first, previous) = current.adopt(node, 1);
+        assert!(previous.is_none());
+
+        let (second, previous) = current.adopt(node, 2);
+        assert_eq!(
+            previous,
+            Some(1),
+            "the old connection is handed back to close"
+        );
+
+        // The superseded connection's accept loop ending must not forget the
+        // connection that replaced it.
+        current.release(node, first);
+        assert_eq!(current.entries.get(&node).map(|(_, conn)| *conn), Some(2));
+
+        // Another device's connection never replaces this one.
+        let (_, previous) = current.adopt(other, 3);
+        assert!(previous.is_none());
+        assert_eq!(current.entries.get(&node).map(|(_, conn)| *conn), Some(2));
+
+        current.release(node, second);
+        assert!(!current.entries.contains_key(&node));
+        assert!(current.entries.contains_key(&other));
     }
 
     #[test]
