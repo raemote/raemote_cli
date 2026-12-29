@@ -207,6 +207,27 @@ scp -o ProxyCommand="raemote ssh --proxy <server-node-id>" \
 `ssh` client. `sftp` and `rsync -e "ssh -o ProxyCommand=..."` work the same way.
 The server needs no change: `raemoted` already carries raw SSH bytes.
 
+To make a server a normal SSH host alias — so `git clone`, `scp`, `sftp`,
+`rsync` and plain `ssh` need no `ProxyCommand` flag — add a managed
+`~/.ssh/config` entry:
+
+```sh
+raemote ssh-config add alice@mymachine_1     # alias defaults to the nickname
+raemote ssh-config add <node-id> --alias box # or pick the host name
+raemote ssh-config list
+raemote ssh-config remove box
+
+git clone machine_1:/home/alice/repo         # works like any SSH host
+```
+
+The entry is one delimited block (`# >>> raemote: <alias> >>>` … `# <<<
+raemote: <alias> <<<`) containing `Host`, an optional `User`, and
+`ProxyCommand raemote ssh --proxy <node-id>`; the rest of `~/.ssh/config` is
+kept byte-for-byte, updates are idempotent, and a symlinked config stays a
+symlink. If another `Host <alias>` already exists outside the managed block,
+the command refuses and asks for `--alias`. For a two-way git remote, point it
+at a bare repo (`git init --bare` or `git clone --bare`).
+
 SSH is opt-in per device: a restricted link withholds SSH by default, a
 full-access link inherits it (SSH is on at the server with `sshd.enabled`),
 and `--ssh` / `--no-ssh` override either default. Change an existing device with
@@ -373,6 +394,8 @@ raemote status                        # running? how many apps found?
 raemote discover                      # rescan now (also runs every 30s)
 raemote connect [<uri|node-id|nickname|prefix>]  # browse apps in a local web UI
 raemote ssh [--proxy] [user@]<node-id|nickname|prefix>  # --proxy for scp/sftp
+raemote ssh-config add [user@]<id|nickname|prefix> [--alias NAME]  # ~/.ssh/config
+raemote ssh-config list | remove <alias>
 raemote servers list                  # remembered servers for connect/ssh
 raemote servers rename <id|prefix> <nickname>
 raemote apps list                     # what was found, plus manual/exposed entries

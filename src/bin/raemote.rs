@@ -76,6 +76,11 @@ enum Commands {
         #[arg(long)]
         proxy: bool,
     },
+    /// Manage ~/.ssh/config Host entries that tunnel through `raemote ssh --proxy`
+    SshConfig {
+        #[command(subcommand)]
+        command: SshConfigCommands,
+    },
     /// Send a push notification to a paired device (iOS in v1)
     Notify {
         /// Phone node id, unique prefix, or display name
@@ -363,6 +368,30 @@ enum DevicesCommands {
 }
 
 #[derive(Subcommand)]
+enum SshConfigCommands {
+    /// Add or update a managed Host entry (for git, scp, sftp, rsync, ssh)
+    Add {
+        /// `[user@]<node-id|nickname|prefix>`
+        target: String,
+        /// SSH host alias to write (default: the server's nickname/name,
+        /// else `raemote-<first 8 node-id chars>`)
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// Remove a managed Host entry
+    Remove {
+        /// The host alias written by `add`
+        alias: String,
+    },
+    /// List managed Host entries
+    List {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ServersCommands {
     /// List remembered servers, most recently used first
     List {
@@ -531,6 +560,11 @@ async fn run(cli: Cli) -> Result<()> {
             no_open,
         } => raemote::connector::run(target.as_deref(), port, !no_open).await,
         Commands::Ssh { target, proxy } => raemote::ssh_client::run(&target, proxy).await,
+        Commands::SshConfig { command } => match command {
+            SshConfigCommands::Add { target, alias } => cmd_ssh_config_add(&target, alias.as_deref()),
+            SshConfigCommands::Remove { alias } => cmd_ssh_config_remove(&alias),
+            SshConfigCommands::List { json } => cmd_ssh_config_list(json),
+        },
         Commands::Notify {
             device_id,
             all,
@@ -1200,6 +1234,58 @@ async fn cmd_pair(
         Response::Error(message) => Err(anyhow::anyhow!("{message}")),
         resp => Err(anyhow::anyhow!("unexpected response: {resp:?}")),
     }
+}
+
+fn cmd_ssh_config_add(target: &str, alias: Option<&str>) -> Result<()> {
+    let entry = raemote::ssh_config::add(target, alias)?;
+    let path = raemote::ssh_config::config_path()?;
+    let user = match entry.user.as_deref() {
+        Some(user) => format!(" (user {user})"),
+        None => String::new(),
+    };
+    println!(
+        "wrote {} entry {:?}{user} -> {}\n  ssh {}\n  git clone {}:/path/to/repo",
+        path.display(),
+        entry.alias,
+        entry.node,
+        entry.alias,
+        entry.alias
+    );
+    Ok(())
+}
+
+fn cmd_ssh_config_remove(alias: &str) -> Result<()> {
+    let path = raemote::ssh_config::config_path()?;
+    if raemote::ssh_config::remove(alias)? {
+        println!("removed {} entry {alias:?}", path.display());
+        Ok(())
+    } else {
+        anyhow::bail!("{} has no raemote-managed Host {alias:?}", path.display())
+    }
+}
+
+fn cmd_ssh_config_list(json: bool) -> Result<()> {
+    let entries = raemote::ssh_config::list()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    if entries.is_empty() {
+        println!("no raemote SSH aliases yet");
+        println!("Add one with `raemote ssh-config add <server>`.");
+        return Ok(());
+    }
+    println!("{} raemote SSH alias(es):", entries.len());
+    for entry in entries {
+        let target = match entry.user.as_deref() {
+            Some(user) => format!("{user}@{}", entry.node),
+            None => entry.node.clone(),
+        };
+        println!("  {:<24} -> {target}", entry.alias);
+    }
+    println!();
+    println!("Use them like any SSH host: `ssh <alias>`, `git clone <alias>:/path/to/repo`.");
+    Ok(())
 }
 
 fn cmd_servers_list(json: bool) -> Result<()> {
@@ -3551,6 +3637,45 @@ async fn cmd_apps_unhide(target: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_config_add_parses_target_and_alias() {
+        let cli = Cli::parse_from([
+            "raemote",
+            "ssh-config",
+            "add",
+            "leo@mymachine_1",
+            "--alias",
+            "box",
+        ]);
+        match cli.command {
+            Commands::SshConfig {
+                command: SshConfigCommands::Add { target, alias },
+            } => {
+                assert_eq!(target, "leo@mymachine_1");
+                assert_eq!(alias.as_deref(), Some("box"));
+            }
+            _ => panic!("expected `ssh-config add`"),
+        }
+    }
+
+    #[test]
+    fn ssh_config_remove_and_list_parse() {
+        let cli = Cli::parse_from(["raemote", "ssh-config", "remove", "box"]);
+        assert!(matches!(
+            cli.command,
+            Commands::SshConfig {
+                command: SshConfigCommands::Remove { .. }
+            }
+        ));
+        let cli = Cli::parse_from(["raemote", "ssh-config", "list", "--json"]);
+        assert!(matches!(
+            cli.command,
+            Commands::SshConfig {
+                command: SshConfigCommands::List { json: true }
+            }
+        ));
+    }
 
     #[test]
     fn ssh_accepts_a_proxy_flag() {

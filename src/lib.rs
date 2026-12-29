@@ -27,7 +27,8 @@
 //! server's apps to `127.0.0.1`. [`ssh_client`] is the CLI-side `raemote ssh`
 //! login that hands a tunneled loopback port to the system `ssh` client, or
 //! (`--proxy`) speaks SSH on stdio for use as an OpenSSH `ProxyCommand`.
-//! [`watchdog`] keeps the endpoint reachable by
+//! [`ssh_config`] writes managed `Host` entries into `~/.ssh/config` so git,
+//! scp and rsync can use those aliases directly. [`watchdog`] keeps the endpoint reachable by
 //! rebuilding it in place when iroh's relay task stalls.
 //!
 //! # Configuration
@@ -66,6 +67,7 @@ pub mod qr;
 pub mod service;
 pub mod ssh;
 pub mod ssh_client;
+pub mod ssh_config;
 pub mod tls;
 pub mod update;
 pub mod watchdog;
